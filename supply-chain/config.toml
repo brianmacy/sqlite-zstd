@@ -141,18 +141,3 @@ notes = "Safe transmute helpers via criterion -> ciborium -> half; DEV-ONLY (ben
 version = "0.8.33"
 criteria = "safe-to-run"
 notes = "Derive macros for zerocopy via criterion -> ciborium -> half; DEV-ONLY (benchmarks), safe-to-run. Publisher joshlf; publisher not in any imported [[trusted]] set and no imported audit covers this version."
-
-[[exemptions.zstd]]
-version = "0.14.0"
-criteria = "safe-to-deploy"
-notes = "Zstandard bindings used directly for TEXT compression (shipped). Publisher gyscos; publisher not in any imported [[trusted]] set and no imported audit covers this version."
-
-[[exemptions.zstd-safe]]
-version = "8.0.0"
-criteria = "safe-to-deploy"
-notes = "Safe wrapper over zstd-sys used by zstd (shipped). Publisher gyscos; publisher not in any imported [[trusted]] set and no imported audit covers this version."
-
-[[exemptions.zstd-sys]]
-version = "2.1.0+zstd.1.5.7"
-criteria = "safe-to-deploy"
-notes = "Builds and links the vendored libzstd C library (shipped). Publisher gyscos; publisher not in any imported [[trusted]] set and no imported audit covers this version."

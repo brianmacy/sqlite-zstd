@@ -84,25 +84,21 @@ SELECT zstd_disable('documents', 'content');
 
 ### Query Optimization
 
-The virtual table implementation automatically optimizes queries with WHERE clauses:
+Equality conditions on uncompressed columns are passed to the underlying table, so they use its indexes:
 
 ```sql
--- Optimized: pushes constraint to underlying table
+-- Uses the underlying table's index, in any order
 SELECT * FROM documents WHERE id = 1;
-
--- Optimized: range constraints also pushed down
-SELECT * FROM documents WHERE id > 100;
-SELECT * FROM documents WHERE id >= 50 AND id < 100;
-
--- Full table scan (no constraints)
-SELECT * FROM documents;
+SELECT * FROM documents WHERE author = 'x' AND id = 1;
 ```
 
-You can verify optimization with EXPLAIN QUERY PLAN:
+Everything else returns the right rows but reads the whole table: ranges, conditions on compressed columns, `rowid`, and a `COLLATE` in the query that differs from the column's own. An equality condition also reads the whole table when the types differ in a way that makes SQLite convert the column, such as a `TEXT` column compared with an `INTEGER` column. Put the columns you look up by in an index and leave them uncompressed.
+
+`EXPLAIN QUERY PLAN` lists the positions of the columns that were passed down (0 is the first column):
 
 ```sql
 EXPLAIN QUERY PLAN SELECT * FROM documents WHERE id = 1;
--- Shows: SCAN docs VIRTUAL TABLE INDEX 1:
+-- Shows: SCAN documents VIRTUAL TABLE INDEX 0:0
 ```
 
 ### Efficient Joins on Compressed Columns

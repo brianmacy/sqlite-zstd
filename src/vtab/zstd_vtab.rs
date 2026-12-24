@@ -2,18 +2,20 @@
 //!
 //! Supports both regular rowid tables and WITHOUT ROWID tables.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::ffi;
-use rusqlite::types::{Value, ValueRef};
+use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::vtab::{
-    CreateVTab, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection, sqlite3_vtab,
-    update_module,
+    CreateVTab, IndexInfo, Inserts, UpdateVTab, Updates, VTab, VTabConnection, Values,
+    sqlite3_vtab, update_module,
 };
 use rusqlite::{Connection, Result};
 
 use super::conflict::{ConflictMode, get_conflict_mode};
+use super::raw_value::RawValue;
+use super::row_keys::RowKeys;
 use crate::compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker};
 
 /// Configuration for virtual table creation (reserved for future use)
@@ -35,10 +37,46 @@ pub struct ZstdVTab {
     pub all_columns: Vec<(String, String)>, // (name, type)
     pub pk_columns: Vec<String>,            // Primary key column names
     pub is_without_rowid: bool,             // Whether underlying table is WITHOUT ROWID
-    /// Cache mapping synthetic rowid to actual PK values for WITHOUT ROWID tables
-    /// This is needed because cursors return synthetic rowids for non-integer PKs,
-    /// but xUpdate needs the actual PK values for DELETE/UPDATE operations
-    pub(crate) pk_value_cache: Mutex<HashMap<i64, Vec<Value>>>,
+    /// Declared collation of each column, in the order of `all_columns`
+    pub collations: Vec<String>,
+    /// Row ids of a WITHOUT ROWID table
+    row_keys: Mutex<RowKeys>,
+    open_cursors: AtomicUsize,
+}
+
+/// The collation declared for a column of the underlying table; BINARY if it cannot be read.
+fn column_collation(
+    db_handle: *mut ffi::sqlite3,
+    database: &str,
+    table: &str,
+    column: &str,
+) -> String {
+    let names = [database, table, column].map(std::ffi::CString::new);
+    let [Ok(database), Ok(table), Ok(column)] = names else {
+        return "BINARY".to_string();
+    };
+    let mut collation: *const std::ffi::c_char = std::ptr::null();
+    // SAFETY: the names outlive the call, unwanted outputs may be null, and the collation name is copied at once.
+    unsafe {
+        let rc = ffi::sqlite3_table_column_metadata(
+            db_handle,
+            database.as_ptr(),
+            table.as_ptr(),
+            column.as_ptr(),
+            std::ptr::null_mut(),
+            &mut collation,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if rc == ffi::SQLITE_OK && !collation.is_null() {
+            std::ffi::CStr::from_ptr(collation)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            "BINARY".to_string()
+        }
+    }
 }
 
 /// Check if a table is WITHOUT ROWID by attempting to select rowid
@@ -71,6 +109,82 @@ fn detect_without_rowid(db_handle: *mut ffi::sqlite3, table_name: &str) -> bool 
 
     // If prepare failed, likely because "no such column: rowid"
     rc != ffi::SQLITE_OK
+}
+
+impl ZstdVTab {
+    /// True for a real column (not the rowid, which is negative) that is not compressed and has this collation.
+    fn is_stored_with(&self, column: i32, collation: &str) -> bool {
+        usize::try_from(column).is_ok_and(|i| {
+            self.all_columns
+                .get(i)
+                .is_some_and(|(name, _)| !self.compressed_columns.contains(name))
+                && self.collations[i].eq_ignore_ascii_case(collation)
+        })
+    }
+
+    /// Positions of the primary key columns, in the order of `pk_columns`.
+    pub(crate) fn pk_indexes(&self) -> impl Iterator<Item = usize> {
+        self.pk_columns
+            .iter()
+            .filter_map(|pk| self.all_columns.iter().position(|(name, _)| name == pk))
+    }
+
+    fn row_keys(&self) -> Result<MutexGuard<'_, RowKeys>> {
+        self.row_keys
+            .lock()
+            .map_err(|_| rusqlite::Error::ModuleError("row keys unavailable".to_string()))
+    }
+
+    pub(crate) fn row_id(&self, key: Vec<RawValue>) -> Result<i64> {
+        Ok(self.row_keys()?.id_of(key))
+    }
+
+    /// Row ids are only needed while a statement runs. SQLite closes its cursors before it applies an UPDATE or
+    /// DELETE, so the ids are dropped when the next statement opens its first cursor, not when the last one closes.
+    pub(crate) fn cursor_opened(&self) -> Result<()> {
+        if self.open_cursors.load(Ordering::Relaxed) == 0 {
+            self.row_keys()?.clear();
+        }
+        self.open_cursors.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn cursor_closed(&self) {
+        self.open_cursors.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The WHERE clause and values that name one row of the underlying table.
+    fn row_condition(&self, row_id: i64) -> Result<(String, Vec<RawValue>)> {
+        if !self.is_without_rowid {
+            return Ok(("rowid = ?".to_string(), vec![RawValue::Integer(row_id)]));
+        }
+        let key = self
+            .row_keys()?
+            .key_of(row_id)
+            .ok_or_else(|| rusqlite::Error::ModuleError(format!("unknown row id {row_id}")))?
+            .to_vec();
+        let columns: Vec<String> = self
+            .pk_indexes()
+            .map(|i| format!("\"{}\" = ?", self.all_columns[i].0))
+            .collect();
+        Ok((columns.join(" AND "), key))
+    }
+
+    /// The column values of an INSERT or UPDATE as they are stored. The first two arguments are row ids.
+    fn values_to_store<'a>(&self, args: &'a Values<'_>) -> Result<Vec<ToSqlOutput<'a>>> {
+        self.all_columns
+            .iter()
+            .zip(args.iter().skip(2))
+            .map(|((name, _), value)| match value.as_str() {
+                Ok(text) if self.compressed_columns.contains(name) => {
+                    compress_with_marker(text, DEFAULT_COMPRESSION_LEVEL)
+                        .map(|blob| ToSqlOutput::Owned(Value::Blob(blob)))
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+                }
+                _ => Ok(ToSqlOutput::Borrowed(value)),
+            })
+            .collect()
+    }
 }
 
 unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
@@ -150,9 +264,33 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
         // Detect if the underlying table is WITHOUT ROWID
         let is_without_rowid = detect_without_rowid(db_handle, &underlying_table);
 
+        let database = std::str::from_utf8(args[1])
+            .map_err(|e| rusqlite::Error::ModuleError(format!("Invalid UTF-8: {}", e)))?;
+        let collations: Vec<String> = all_columns
+            .iter()
+            .map(|(name, _)| column_collation(db_handle, database, &underlying_table, name))
+            .collect();
+
+        // Declaring a collation this connection lacks would make the whole table unusable. `collations` keeps the
+        // real name, so conditions on such a column are not passed down.
+        let conn = unsafe { Connection::from_handle(db_handle)? };
+        let declared: Vec<String> = collations
+            .iter()
+            .map(|name| {
+                let known = conn
+                    .prepare(&format!("SELECT '' = '' COLLATE \"{name}\""))
+                    .is_ok();
+                if known {
+                    name.clone()
+                } else {
+                    "BINARY".to_string()
+                }
+            })
+            .collect();
+
         // Build schema DDL with PRIMARY KEY constraints
         // For WITHOUT ROWID underlying tables, we declare the virtual table as WITHOUT ROWID too
-        let schema = build_schema_ddl(&all_columns, &pk_columns, is_without_rowid);
+        let schema = build_schema_ddl(&all_columns, &declared, &pk_columns);
 
         let vtab = ZstdVTab {
             base: sqlite3_vtab::default(),
@@ -162,60 +300,48 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             all_columns,
             pk_columns,
             is_without_rowid,
-            pk_value_cache: Mutex::new(HashMap::new()),
+            collations,
+            row_keys: Mutex::default(),
+            open_cursors: AtomicUsize::new(0),
         };
 
         Ok((schema, vtab))
     }
 
+    /// Hands plain equality conditions to the underlying table; SQLite evaluates everything else.
+    ///
+    /// `idx_str` lists the column index of each value passed to the cursor's `filter`, in the order the values
+    /// arrive. Conditions keep SQLite's own re-check (`omit` stays off), so a condition handed over here may only
+    /// ever narrow the scan. It must never lose a row, which rules out:
+    /// - compressed columns: the stored value is not the value being compared
+    /// - a collation other than the column's own: the underlying column compares differently
+    /// - the rowid, and ranges
     fn best_index(&self, info: &mut IndexInfo) -> Result<()> {
-        // Handle WHERE clause constraints for query optimization
-        // We encode which constraints we can use in idx_num as a bitmask
-        let mut idx_num = 0;
-        let mut argv_index = 1;
+        let collations: Vec<Option<String>> = (0..info.constraints().count())
+            .map(|i| info.collation(i).ok().map(str::to_string))
+            .collect();
 
-        for (constraint, mut usage) in info.constraints_and_usages() {
-            if !constraint.is_usable() {
-                continue;
-            }
-
-            // We can handle equality and range constraints
-            match constraint.operator() {
-                rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ => {
-                    // Equality constraint: col = value
-                    usage.set_argv_index(argv_index);
-                    usage.set_omit(true); // SQLite can skip re-checking
-                    idx_num |= 1 << constraint.column();
-                    argv_index += 1;
-                }
-                rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_GT
-                | rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_GE
-                | rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LT
-                | rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LE => {
-                    // Range constraints: col > value, col >= value, etc.
-                    usage.set_argv_index(argv_index);
-                    // Don't omit - SQLite should re-check these
-                    idx_num |= 1 << (constraint.column() + 16); // Use upper 16 bits for ranges
-                    argv_index += 1;
-                }
-                _ => {
-                    // Other constraints (LIKE, etc.) - let SQLite handle them
-                }
+        let mut columns: Vec<String> = Vec::new();
+        for ((constraint, mut usage), collation) in info.constraints_and_usages().zip(collations) {
+            let is_equality = constraint.operator()
+                == rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ;
+            if constraint.is_usable()
+                && is_equality
+                && collation.is_some_and(|c| self.is_stored_with(constraint.column(), &c))
+            {
+                columns.push(constraint.column().to_string());
+                usage.set_argv_index(columns.len() as i32);
             }
         }
 
-        info.set_idx_num(idx_num);
-
-        // Estimate cost based on constraints
-        if idx_num > 0 {
-            // With constraints, we expect fewer rows
-            info.set_estimated_cost(10.0);
-            info.set_estimated_rows(100);
-        } else {
-            // Full table scan
+        if columns.is_empty() {
             info.set_estimated_cost(1000.0);
             info.set_estimated_rows(10000);
+        } else {
+            info.set_estimated_cost(10.0);
+            info.set_estimated_rows(100);
         }
+        info.set_idx_str(&columns.join(","));
 
         Ok(())
     }
@@ -238,25 +364,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         // Get ON CONFLICT mode
         let conflict_mode = unsafe { get_conflict_mode(self.db_handle) };
 
-        // Prepare column values with compression
-        let mut values = Vec::new();
-        for (i, (col_name, _)) in self.all_columns.iter().enumerate() {
-            // Try to get as text first for compression
-            if self.compressed_columns.contains(col_name) {
-                if let Ok(text) = args.get::<String>(i + 2) {
-                    let compressed = compress_with_marker(&text, DEFAULT_COMPRESSION_LEVEL)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                    values.push(Value::Blob(compressed));
-                } else {
-                    // Fall back to getting as a generic value
-                    let val: Value = args.get(i + 2)?;
-                    values.push(val);
-                }
-            } else {
-                let val: Value = args.get(i + 2)?;
-                values.push(val);
-            }
-        }
+        let values = self.values_to_store(args)?;
 
         // Build INSERT statement based on conflict mode
         let col_names: Vec<_> = self
@@ -289,19 +397,8 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         let conn = unsafe { Connection::from_handle(self.db_handle)? };
         let mut stmt = conn.prepare(&sql)?;
 
-        // Bind parameters
-        for (i, value) in values.iter().enumerate() {
-            match value {
-                Value::Null => stmt.raw_bind_parameter(i + 1, value)?,
-                Value::Integer(n) => stmt.raw_bind_parameter(i + 1, n)?,
-                Value::Real(f) => stmt.raw_bind_parameter(i + 1, f)?,
-                Value::Text(s) => stmt.raw_bind_parameter(i + 1, s)?,
-                Value::Blob(b) => stmt.raw_bind_parameter(i + 1, b)?,
-            }
-        }
-
         // Execute and handle constraint violations
-        let result = stmt.raw_execute();
+        let result = stmt.execute(rusqlite::params_from_iter(values));
 
         let rowid = match result {
             Ok(_) => {
@@ -336,243 +433,45 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     }
 
     fn delete(&mut self, arg: ValueRef<'_>) -> Result<()> {
+        let (condition, key) = self.row_condition(arg.as_i64()?)?;
+        let sql = format!(
+            "DELETE FROM \"{}\" WHERE {}",
+            self.underlying_table, condition
+        );
         let conn = unsafe { Connection::from_handle(self.db_handle)? };
-
-        if self.is_without_rowid {
-            // For WITHOUT ROWID tables, we need to use PK columns
-            // Check if we have cached PK values (for non-integer PKs with synthetic rowid)
-            if let ValueRef::Integer(synthetic_rowid) = arg
-                && let Ok(cache) = self.pk_value_cache.lock()
-                && let Some(pk_values) = cache.get(&synthetic_rowid)
-            {
-                // We have cached PK values - use them for DELETE
-                let where_clauses: Vec<String> = self
-                    .pk_columns
-                    .iter()
-                    .map(|pk| format!("\"{}\" = ?", pk))
-                    .collect();
-
-                let sql = format!(
-                    "DELETE FROM \"{}\" WHERE {}",
-                    self.underlying_table,
-                    where_clauses.join(" AND ")
-                );
-
-                let mut stmt = conn.prepare(&sql)?;
-                for (i, value) in pk_values.iter().enumerate() {
-                    match value {
-                        Value::Null => stmt.raw_bind_parameter(i + 1, value)?,
-                        Value::Integer(n) => stmt.raw_bind_parameter(i + 1, n)?,
-                        Value::Real(f) => stmt.raw_bind_parameter(i + 1, f)?,
-                        Value::Text(s) => stmt.raw_bind_parameter(i + 1, s)?,
-                        Value::Blob(b) => stmt.raw_bind_parameter(i + 1, b)?,
-                    }
-                }
-                stmt.raw_execute()?;
-                drop(stmt);
-                drop(cache);
-                return Ok(());
-            }
-
-            // Fallback: use the arg directly as the PK value (for integer PKs)
-            if self.pk_columns.len() == 1 {
-                // Single-column PK
-                let pk_col = &self.pk_columns[0];
-                let sql = format!(
-                    "DELETE FROM \"{}\" WHERE \"{}\" = ?",
-                    self.underlying_table, pk_col
-                );
-
-                // Bind the PK value based on its type
-                match arg {
-                    ValueRef::Integer(i) => conn.execute(&sql, [i])?,
-                    ValueRef::Text(t) => {
-                        let s = std::str::from_utf8(t)
-                            .map_err(|e| rusqlite::Error::ModuleError(e.to_string()))?;
-                        conn.execute(&sql, [s])?
-                    }
-                    ValueRef::Blob(b) => conn.execute(&sql, [b])?,
-                    ValueRef::Real(f) => conn.execute(&sql, [f])?,
-                    ValueRef::Null => {
-                        return Err(rusqlite::Error::ModuleError(
-                            "Cannot delete with NULL primary key".to_string(),
-                        ));
-                    }
-                };
-            } else {
-                // Composite PK without cached values - need cursor state
-                return Err(rusqlite::Error::ModuleError(
-                    "DELETE on WITHOUT ROWID table with composite primary key requires cursor state tracking".to_string(),
-                ));
-            }
-        } else {
-            // Regular rowid table
-            let rowid = arg.as_i64()?;
-            let sql = format!("DELETE FROM \"{}\" WHERE rowid = ?", self.underlying_table);
-            conn.execute(&sql, [rowid])?;
-        }
-
+        conn.execute(&sql, rusqlite::params_from_iter(key))?;
         Ok(())
     }
 
     fn update(&mut self, args: &Updates<'_>) -> Result<()> {
-        // args[0] = old rowid/PK (NOT NULL)
-        // args[1] = new rowid/PK
-        // args[2..] = new column values
+        // args[0] = old rowid, args[1] = new rowid, args[2..] = new column values
+        let old_rowid = args.get::<i64>(0)?;
+        let new_rowid = args.get::<i64>(1)?;
+        let (condition, key) = self.row_condition(old_rowid)?;
 
-        // Build SET clauses with compression
-        let mut set_clauses = Vec::new();
-        let mut values = Vec::new();
-
-        for (i, (col_name, _)) in self.all_columns.iter().enumerate() {
-            // Try to get as text first for compression
-            if self.compressed_columns.contains(col_name) {
-                if let Ok(text) = args.get::<String>(i + 2) {
-                    let compressed = compress_with_marker(&text, DEFAULT_COMPRESSION_LEVEL)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                    values.push(Value::Blob(compressed));
-                } else {
-                    // Fall back to getting as a generic value
-                    let val: Value = args.get(i + 2)?;
-                    values.push(val);
-                }
-            } else {
-                let val: Value = args.get(i + 2)?;
-                values.push(val);
-            }
-
-            set_clauses.push(format!("\"{}\" = ?", col_name));
+        let mut values = self.values_to_store(args)?;
+        let mut set_clauses: Vec<String> = self
+            .all_columns
+            .iter()
+            .map(|(name, _)| format!("\"{}\" = ?", name))
+            .collect();
+        if !self.is_without_rowid && old_rowid != new_rowid {
+            set_clauses.push("rowid = ?".to_string());
+            values.push(ToSqlOutput::Owned(Value::Integer(new_rowid)));
         }
+        values.extend(
+            key.iter()
+                .map(|value| ToSqlOutput::Borrowed(value.as_ref())),
+        );
 
+        let sql = format!(
+            "UPDATE \"{}\" SET {} WHERE {}",
+            self.underlying_table,
+            set_clauses.join(", "),
+            condition
+        );
         let conn = unsafe { Connection::from_handle(self.db_handle)? };
-
-        if self.is_without_rowid {
-            // For WITHOUT ROWID tables, use PK columns in WHERE clause
-            // First check if we have cached PK values (for non-integer PKs with synthetic rowid)
-            let synthetic_rowid: i64 = args.get(0)?;
-            let cached_pk_values = self
-                .pk_value_cache
-                .lock()
-                .ok()
-                .and_then(|cache| cache.get(&synthetic_rowid).cloned());
-
-            if self.pk_columns.len() == 1 {
-                // Single-column PK
-                let pk_col = &self.pk_columns[0];
-
-                // Determine the actual PK value to use for WHERE clause
-                let where_pk_value = if let Some(ref cached) = cached_pk_values {
-                    // Use cached PK value (for text/blob PKs)
-                    cached[0].clone()
-                } else {
-                    // Use the rowid directly (for integer PKs, it IS the PK value)
-                    Value::Integer(synthetic_rowid)
-                };
-
-                values.push(where_pk_value);
-
-                let sql = format!(
-                    "UPDATE \"{}\" SET {} WHERE \"{}\" = ?",
-                    self.underlying_table,
-                    set_clauses.join(", "),
-                    pk_col
-                );
-
-                let mut stmt = conn.prepare(&sql)?;
-                for (i, value) in values.iter().enumerate() {
-                    match value {
-                        Value::Null => stmt.raw_bind_parameter(i + 1, value)?,
-                        Value::Integer(n) => stmt.raw_bind_parameter(i + 1, n)?,
-                        Value::Real(f) => stmt.raw_bind_parameter(i + 1, f)?,
-                        Value::Text(s) => stmt.raw_bind_parameter(i + 1, s)?,
-                        Value::Blob(b) => stmt.raw_bind_parameter(i + 1, b)?,
-                    }
-                }
-                stmt.raw_execute()?;
-                drop(stmt);
-            } else {
-                // Composite PK - build WHERE clause for all PK columns
-                // The new PK values are in the column values (args[2..])
-                // The old PK values need to be extracted from args somehow
-                // For now, use the column values directly as we're updating in place
-
-                // Build WHERE clause using PK columns
-                let where_clauses: Vec<String> = self
-                    .pk_columns
-                    .iter()
-                    .map(|pk| format!("\"{}\" = ?", pk))
-                    .collect();
-
-                let sql = format!(
-                    "UPDATE \"{}\" SET {} WHERE {}",
-                    self.underlying_table,
-                    set_clauses.join(", "),
-                    where_clauses.join(" AND ")
-                );
-
-                // Get old PK values from args[0] - for composite keys, this might be encoded
-                // Alternatively, we can use the new PK values from the column data
-                // since we're updating to those values anyway
-
-                // Collect PK values from the new column values (args[2..])
-                let mut pk_values = Vec::new();
-                for pk_col in &self.pk_columns {
-                    if let Some(idx) = self.all_columns.iter().position(|(name, _)| name == pk_col)
-                    {
-                        let val: Value = args.get(idx + 2)?;
-                        pk_values.push(val);
-                    }
-                }
-
-                // Append PK values for WHERE clause
-                values.extend(pk_values);
-
-                let mut stmt = conn.prepare(&sql)?;
-                for (i, value) in values.iter().enumerate() {
-                    match value {
-                        Value::Null => stmt.raw_bind_parameter(i + 1, value)?,
-                        Value::Integer(n) => stmt.raw_bind_parameter(i + 1, n)?,
-                        Value::Real(f) => stmt.raw_bind_parameter(i + 1, f)?,
-                        Value::Text(s) => stmt.raw_bind_parameter(i + 1, s)?,
-                        Value::Blob(b) => stmt.raw_bind_parameter(i + 1, b)?,
-                    }
-                }
-                stmt.raw_execute()?;
-                drop(stmt);
-            }
-        } else {
-            // Regular rowid table
-            let old_rowid = args.get::<i64>(0)?;
-            let new_rowid = args.get::<i64>(1)?;
-
-            // Handle rowid change
-            if old_rowid != new_rowid {
-                set_clauses.push("rowid = ?".to_string());
-                values.push(Value::Integer(new_rowid));
-            }
-
-            values.push(Value::Integer(old_rowid));
-
-            let sql = format!(
-                "UPDATE \"{}\" SET {} WHERE rowid = ?",
-                self.underlying_table,
-                set_clauses.join(", ")
-            );
-
-            let mut stmt = conn.prepare(&sql)?;
-            for (i, value) in values.iter().enumerate() {
-                match value {
-                    Value::Null => stmt.raw_bind_parameter(i + 1, value)?,
-                    Value::Integer(n) => stmt.raw_bind_parameter(i + 1, n)?,
-                    Value::Real(f) => stmt.raw_bind_parameter(i + 1, f)?,
-                    Value::Text(s) => stmt.raw_bind_parameter(i + 1, s)?,
-                    Value::Blob(b) => stmt.raw_bind_parameter(i + 1, b)?,
-                }
-            }
-            stmt.raw_execute()?;
-            drop(stmt);
-        }
-
+        conn.execute(&sql, rusqlite::params_from_iter(values))?;
         Ok(())
     }
 }
@@ -584,18 +483,19 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
 /// handle WITHOUT ROWID underlying tables without declaring itself as WITHOUT ROWID.
 fn build_schema_ddl(
     columns: &[(String, String)],
+    collations: &[String],
     pk_columns: &[String],
-    _without_rowid: bool,
 ) -> String {
     // Build column definitions
     let col_defs: Vec<String> = columns
         .iter()
-        .map(|(name, col_type)| {
+        .zip(collations)
+        .map(|((name, col_type), collation)| {
             // Only add PRIMARY KEY inline for single-column primary keys
             if pk_columns.len() == 1 && pk_columns.contains(name) {
-                format!("\"{}\" {} PRIMARY KEY", name, col_type)
+                format!("\"{name}\" {col_type} PRIMARY KEY COLLATE \"{collation}\"")
             } else {
-                format!("\"{}\" {}", name, col_type)
+                format!("\"{name}\" {col_type} COLLATE \"{collation}\"")
             }
         })
         .collect();

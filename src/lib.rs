@@ -8,7 +8,7 @@
 //! - **Transparent compression**: INSERT/UPDATE automatically compress TEXT columns
 //! - **Transparent decompression**: SELECT automatically decompresses
 //! - **ON CONFLICT support**: All 5 SQLite conflict modes (REPLACE, IGNORE, ABORT, FAIL, ROLLBACK)
-//! - **Query optimization**: WHERE clause constraints pushed to underlying table
+//! - **Query optimization**: equality conditions on uncompressed columns use the underlying table's indexes
 //! - **Smart compression**: Small strings (< 64 bytes) stored raw, large strings compressed
 //! - **Deterministic**: Same input produces same output (enables equality joins)
 //!

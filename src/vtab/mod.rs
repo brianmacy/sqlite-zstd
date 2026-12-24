@@ -5,6 +5,8 @@
 
 pub mod conflict;
 pub mod cursor;
+mod raw_value;
+mod row_keys;
 pub mod zstd_vtab;
 
 // Public API exports (used by lib.rs and potentially external code)

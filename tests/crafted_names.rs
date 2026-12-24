@@ -66,6 +66,119 @@ fn a_quote_in_a_configured_column_name_is_an_error() {
 }
 
 #[test]
+fn a_configured_column_name_cannot_replace_the_schema() {
+    let conn = Connection::open_in_memory().unwrap();
+    sqlite_zstd::register_functions(&conn).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+         INSERT INTO d VALUES (1, 'one', 'two');
+         SELECT zstd_enable('d');
+         UPDATE _zstd_config SET column_name = 'b, id:INTEGER|a:TEXT' WHERE column_name = 'b';",
+    )
+    .unwrap();
+    let result = texts(&conn, "SELECT zstd_disable('d', 'a')");
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(texts(&conn, "SELECT a || b FROM d").unwrap(), ["onetwo"]);
+}
+
+/// The type of `b` declares a fourth column that the definition does not list.
+#[test]
+fn a_type_that_declares_another_column_is_an_error() {
+    let conn = connection();
+    conn.execute_batch(
+        r#"CREATE TABLE r ("(a" T, b T, "c)" T);
+           INSERT INTO r VALUES (1, 2, 3);
+           CREATE VIRTUAL TABLE t USING zstd(r, none, (a:T|b:T, e TEXT|c):T);"#,
+    )
+    .unwrap();
+    let read = conn.query_row("SELECT * FROM t", [], |_| Ok(()));
+    assert!(read.is_err(), "{read:?}");
+}
+
+/// Each statement would run itself again until the stack is gone.
+#[test]
+fn a_table_defined_over_itself_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let created = Connection::open(&path).unwrap();
+    sqlite_zstd::register_functions(&created).unwrap();
+    created
+        .execute_batch(
+            "CREATE VIRTUAL TABLE t USING zstd(t, none, a:TEXT);
+             CREATE VIRTUAL TABLE x USING zstd(y, none, a:TEXT);
+             CREATE VIRTUAL TABLE y USING zstd(x, none, a:TEXT);
+             CREATE VIRTUAL TABLE c0 USING zstd(docs, none, id:INTEGER|body:TEXT);",
+        )
+        .unwrap();
+    for i in 1..500 {
+        created
+            .execute_batch(&format!(
+                "CREATE VIRTUAL TABLE c{i} USING zstd(c{}, none, id:INTEGER|body:TEXT)",
+                i - 1
+            ))
+            .unwrap();
+    }
+    drop(created);
+
+    // As it arrives from someone else: none of the tables is connected yet
+    let conn = Connection::open(&path).unwrap();
+    sqlite_zstd::register_functions(&conn).unwrap();
+    for table in ["t", "x"] {
+        for sql in [
+            format!("SELECT a FROM {table}"),
+            format!("INSERT INTO {table} VALUES ('a') RETURNING 'a'"),
+        ] {
+            let result = texts(&conn, &sql);
+            assert!(result.is_err(), "{sql}: {result:?}");
+        }
+    }
+    let chain = texts(&conn, "SELECT body FROM c499");
+    assert!(chain.is_err(), "{chain:?}");
+
+    // The limit is not used up by the statements that hit it
+    conn.execute_batch(
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+         INSERT INTO docs VALUES (1, 'plain');
+         SELECT zstd_enable('docs');",
+    )
+    .unwrap();
+    assert_eq!(texts(&conn, "SELECT body FROM docs").unwrap(), ["plain"]);
+}
+
+#[test]
+fn enable_refuses_names_the_definition_cannot_hold() {
+    for column in ["a:b", " lead", "a|b", "a,b", "a)b"] {
+        let conn = connection();
+        conn.execute_batch(&format!(
+            r#"CREATE TABLE d ("{column}" TEXT); INSERT INTO d VALUES ('kept');"#
+        ))
+        .unwrap();
+        let result = texts(&conn, "SELECT zstd_enable('d')");
+        assert!(result.is_err(), "{column}: {result:?}");
+        assert_eq!(texts(&conn, "SELECT * FROM d").unwrap(), ["kept"]);
+    }
+}
+
+#[test]
+fn enable_accepts_spaces_and_parentheses_in_names() {
+    let conn = connection();
+    conn.execute_batch(
+        r#"CREATE TABLE d ("weight (kg, net)" TEXT, "Mixed Case" VARCHAR(10), price DECIMAL(10,2));
+           SELECT zstd_enable('d');
+           INSERT INTO d VALUES ('one', 'two', 3);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        texts(
+            &conn,
+            r#"SELECT "weight (kg, net)" || "Mixed Case" || price FROM d"#
+        )
+        .unwrap(),
+        ["onetwo3"]
+    );
+}
+
+#[test]
 fn a_quote_in_a_table_argument_does_not_end_the_name() {
     let conn = connection();
     conn.query_row("SELECT zstd_enable('docs')", [], |_| Ok(()))

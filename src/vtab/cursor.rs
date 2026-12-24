@@ -9,6 +9,7 @@ use rusqlite::vtab::{Context, VTabCursor, sqlite3_vtab_cursor};
 use std::marker::PhantomData;
 use std::os::raw::c_int;
 
+use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::zstd_vtab::ZstdVTab;
 use crate::compression::decompress_with_marker;
@@ -239,6 +240,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
 
     fn next(&mut self) -> Result<()> {
         let stmt = self.statement()?;
+        let _nested = Nested::enter()?;
         match unsafe { ffi::sqlite3_step(stmt) } {
             ffi::SQLITE_ROW => self.eof = false,
             ffi::SQLITE_DONE => self.eof = true,
@@ -258,8 +260,11 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
 
     fn column(&self, ctx: &mut Context, col: c_int) -> Result<()> {
         let col = col as usize;
+        // A crafted column type can declare more columns than the definition lists
+        let (name, _) = self.vtab.all_columns.get(col).ok_or_else(|| {
+            rusqlite::Error::ModuleError(format!("column {col} is not in the definition"))
+        })?;
         let value = self.stored_value(col)?;
-        let (name, _) = &self.vtab.all_columns[col];
 
         let result = match value {
             ValueRef::Blob(blob)

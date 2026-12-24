@@ -14,6 +14,7 @@ use rusqlite::vtab::{
 use rusqlite::{Connection, Result};
 
 use super::conflict::{ConflictMode, get_conflict_mode};
+use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::row_keys::RowKeys;
 use crate::compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker};
@@ -80,36 +81,10 @@ fn column_collation(
     }
 }
 
-/// Check if a table is WITHOUT ROWID by attempting to select rowid
-fn detect_without_rowid(db_handle: *mut ffi::sqlite3, table_name: &str) -> bool {
-    // Try to prepare a query that selects rowid
-    // If it fails with "no such column: rowid", the table is WITHOUT ROWID
-    let sql = format!("SELECT rowid FROM {} LIMIT 0", quoted(table_name));
-    let sql_cstr = match std::ffi::CString::new(sql) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-
-    let mut stmt_ptr: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
-    let rc = unsafe {
-        ffi::sqlite3_prepare_v2(
-            db_handle,
-            sql_cstr.as_ptr(),
-            -1,
-            &mut stmt_ptr,
-            std::ptr::null_mut(),
-        )
-    };
-
-    // Clean up statement if it was created
-    if !stmt_ptr.is_null() {
-        unsafe {
-            ffi::sqlite3_finalize(stmt_ptr);
-        }
-    }
-
-    // If prepare failed, likely because "no such column: rowid"
-    rc != ffi::SQLITE_OK
+/// Whether SQLite can prepare a query for these columns of the underlying table.
+fn can_select(conn: &Connection, columns: &str, table: &str) -> bool {
+    conn.prepare(&format!("SELECT {columns} FROM {} LIMIT 0", quoted(table)))
+        .is_ok()
 }
 
 impl ZstdVTab {
@@ -262,19 +237,29 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
         // Get database handle for later use in insert/update/delete operations
         let db_handle = unsafe { db.handle() };
 
-        // Detect if the underlying table is WITHOUT ROWID
-        let is_without_rowid = detect_without_rowid(db_handle, &underlying_table);
+        let conn = unsafe { Connection::from_handle(db_handle)? };
+
+        // Reading the underlying table connects it first, if it is a compressed table too
+        let _nested = Nested::enter()?;
+        let is_without_rowid = !can_select(&conn, "rowid", &underlying_table);
+        // SQLite crashes when asked about the columns of a table that is still being created (one defined over itself)
+        let is_readable = can_select(&conn, "*", &underlying_table);
 
         let database = std::str::from_utf8(args[1])
             .map_err(|e| rusqlite::Error::ModuleError(format!("Invalid UTF-8: {}", e)))?;
         let collations: Vec<String> = all_columns
             .iter()
-            .map(|(name, _)| column_collation(db_handle, database, &underlying_table, name))
+            .map(|(name, _)| {
+                if is_readable {
+                    column_collation(db_handle, database, &underlying_table, name)
+                } else {
+                    "BINARY".to_string()
+                }
+            })
             .collect();
 
         // Declaring a collation this connection lacks would make the whole table unusable. `collations` keeps the
         // real name, so conditions on such a column are not passed down.
-        let conn = unsafe { Connection::from_handle(db_handle)? };
         let declared: Vec<String> = collations
             .iter()
             .map(|name| {
@@ -358,6 +343,7 @@ impl<'vtab> CreateVTab<'vtab> for ZstdVTab {
 
 impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     fn insert(&mut self, args: &Inserts<'_>) -> Result<i64> {
+        let _nested = Nested::enter()?;
         // args[0] = old rowid (NULL for INSERT)
         // args[1] = new rowid (NULL = auto-assign, otherwise explicit)
         // args[2..] = column values
@@ -434,6 +420,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     }
 
     fn delete(&mut self, arg: ValueRef<'_>) -> Result<()> {
+        let _nested = Nested::enter()?;
         let (condition, key) = self.row_condition(arg.as_i64()?)?;
         let sql = format!(
             "DELETE FROM {} WHERE {}",
@@ -446,6 +433,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     }
 
     fn update(&mut self, args: &Updates<'_>) -> Result<()> {
+        let _nested = Nested::enter()?;
         // args[0] = old rowid, args[1] = new rowid, args[2..] = new column values
         let old_rowid = args.get::<i64>(0)?;
         let new_rowid = args.get::<i64>(1)?;

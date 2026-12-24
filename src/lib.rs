@@ -173,6 +173,63 @@ fn get_all_columns_with_pk(
     Ok(columns)
 }
 
+/// Whether a name or type comes back unchanged after SQLite splits the virtual table's arguments at commas (except
+/// inside parentheses) and we split them at `|` and `:`.
+fn fits_definition(text: &str) -> bool {
+    let mut depth = 0;
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return false,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return false,
+            '|' | ':' => return false,
+            _ => {}
+        }
+    }
+    depth == 0 && text.trim() == text
+}
+
+/// The statement that creates the compressed table over `raw_table`.
+///
+/// Schema format: "col1:TYPE1:PK|col2:TYPE2|...". The arguments are not quoted: quotes would become part of their value.
+fn create_vtab_sql(
+    table: &str,
+    raw_table: &str,
+    compressed: &[String],
+    columns: &[(String, String, bool)],
+) -> std::result::Result<String, String> {
+    if let Some(name) = compressed
+        .iter()
+        .find(|name| !columns.iter().any(|(column, _, _)| column == *name))
+    {
+        return Err(format!("column '{name}' not found in table '{table}'"));
+    }
+    if let Some((name, col_type, _)) = columns
+        .iter()
+        .find(|(name, col_type, _)| !fits_definition(name) || !fits_definition(col_type))
+    {
+        return Err(format!(
+            "cannot compress table '{table}': the name or type of column '{name}' ({col_type}) has a comma, '|', ':', \
+             unmatched parenthesis or outer space"
+        ));
+    }
+
+    let schema: Vec<String> = columns
+        .iter()
+        .map(|(name, col_type, is_pk)| {
+            let pk = if *is_pk { ":PK" } else { "" };
+            format!("{name}:{col_type}{pk}")
+        })
+        .collect();
+    Ok(format!(
+        "CREATE VIRTUAL TABLE {} USING zstd({raw_table}, {}, {})",
+        quoted(table),
+        compressed.join("|"),
+        schema.join("|")
+    ))
+}
+
 // =============================================================================
 // Enable/Disable Functions
 // =============================================================================
@@ -287,33 +344,8 @@ fn zstd_enable_impl(
         )
         .map_err(|e| format!("failed to rename table: {}", e))?;
 
-        // Build schema string: "col1:TYPE1:PK|col2:TYPE2|..." (PK suffix for primary keys)
-        // Use | as delimiter because commas are interpreted as SQL argument separators
-        let schema_str = all_columns_with_pk
-            .iter()
-            .map(|(name, col_type, is_pk)| {
-                if *is_pk {
-                    format!("{}:{}:PK", name, col_type)
-                } else {
-                    format!("{}:{}", name, col_type)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-
-        // Build compressed columns string: "col1|col2|..."
-        let compressed_cols_str = compress_columns.join("|");
-
-        // Create virtual table
-        // Format: CREATE VIRTUAL TABLE name USING zstd(underlying, cols, schema)
-        // Note: Don't use quotes around arguments - they become part of the argument value!
-        let create_vtab = format!(
-            "CREATE VIRTUAL TABLE {} USING zstd({}, {}, {})",
-            quoted(table),
-            raw_table,
-            compressed_cols_str,
-            schema_str
-        );
+        let create_vtab =
+            create_vtab_sql(table, &raw_table, &compress_columns, &all_columns_with_pk)?;
         conn.execute(&create_vtab, [])
             .map_err(|e| format!("failed to create virtual table: {}", e))?;
 
@@ -441,29 +473,8 @@ fn zstd_disable_impl(
                 conn.execute(&format!("DROP TABLE {}", quoted(table)), [])
                     .map_err(|e| format!("failed to drop virtual table: {}", e))?;
 
-                // Build new schema string with PK info (use | delimiter)
-                let schema_str = all_columns_with_pk
-                    .iter()
-                    .map(|(name, col_type, is_pk)| {
-                        if *is_pk {
-                            format!("{}:{}:PK", name, col_type)
-                        } else {
-                            format!("{}:{}", name, col_type)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|");
-
-                let compressed_cols_str = remaining_columns.join("|");
-
-                // Recreate virtual table
-                let create_vtab = format!(
-                    "CREATE VIRTUAL TABLE {} USING zstd({}, {}, {})",
-                    quoted(table),
-                    raw_table,
-                    compressed_cols_str,
-                    schema_str
-                );
+                let create_vtab =
+                    create_vtab_sql(table, &raw_table, &remaining_columns, &all_columns_with_pk)?;
                 conn.execute(&create_vtab, [])
                     .map_err(|e| format!("failed to recreate virtual table: {}", e))?;
 

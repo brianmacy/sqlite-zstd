@@ -5,6 +5,7 @@
 
 pub mod conflict;
 pub mod cursor;
+mod nesting;
 mod raw_value;
 mod row_keys;
 pub mod zstd_vtab;

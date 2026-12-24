@@ -68,7 +68,7 @@ The extension uses SQLite virtual tables (not view+triggers) to provide:
 - **Transparent compression**: INSERT/UPDATE automatically compress TEXT columns
 - **Transparent decompression**: SELECT automatically decompresses
 - **ON CONFLICT support**: All 5 modes (REPLACE, IGNORE, ABORT, FAIL, ROLLBACK)
-- **Query optimization**: WHERE clause constraints can be pushed down (future enhancement)
+- **Query optimization**: equality on uncompressed columns is pushed down; `idx_str` carries the column of each value, and SQLite re-checks every condition (`tests/constraints.rs` compares each query with a plain table)
 
 Implementation details:
 1. `zstd_enable(table)` creates a virtual table via `CREATE VIRTUAL TABLE ... USING zstd(...)`

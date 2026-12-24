@@ -20,6 +20,7 @@ zstd = "0.14"
 rusqlite = { git = "https://github.com/brianmacy/rusqlite", branch = "custom-vtab-features", features = ["functions", "vtab"] }
 
 [dev-dependencies]
+rusqlite = { git = "https://github.com/brianmacy/rusqlite", branch = "custom-vtab-features", features = ["collation"] }
 tempfile = "3"
 criterion = "0.8"
 

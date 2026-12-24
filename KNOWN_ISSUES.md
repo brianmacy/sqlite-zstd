@@ -130,6 +130,28 @@ Run tests:
 cargo test test_insert_or_ignore
 ```
 
+## `IN (SELECT ...)` With Different Column Types
+
+When an uncompressed `TEXT` or `BLOB` column is matched against a subquery column of a different type, the result can miss rows, repeat them, or include rows that do not match. `UPDATE` and `DELETE` with such a condition change the wrong rows:
+
+```sql
+-- code is TEXT, number is INTEGER
+SELECT * FROM documents WHERE code IN (SELECT number FROM other);
+```
+
+SQLite runs the scan once per value and re-checks each row without converting types. Put a `+` before the column to turn that off (the query then reads the whole table), or cast the subquery column to the same type:
+
+```sql
+SELECT * FROM documents WHERE +code IN (SELECT number FROM other);
+SELECT * FROM documents WHERE code IN (SELECT CAST(number AS TEXT) FROM other);
+```
+
+The cast compares as text, so `'05'` does not match `5`. The same applies to `(a, b) IN (SELECT ...)`. Subqueries of the same type, lists of constants, and joins are not affected.
+
+## Custom Collations
+
+A column with an application-defined collation needs that collation registered before the connection first uses the table. If it is registered later, comparisons on that column use `BINARY` until the connection is reopened.
+
 ## Composite Primary Keys
 
 ### Support

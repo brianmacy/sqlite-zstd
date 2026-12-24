@@ -17,6 +17,7 @@ use super::conflict::{ConflictMode, get_conflict_mode};
 use super::raw_value::RawValue;
 use super::row_keys::RowKeys;
 use crate::compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker};
+use crate::sql_name::quoted;
 
 /// Configuration for virtual table creation (reserved for future use)
 #[derive(Debug)]
@@ -83,7 +84,7 @@ fn column_collation(
 fn detect_without_rowid(db_handle: *mut ffi::sqlite3, table_name: &str) -> bool {
     // Try to prepare a query that selects rowid
     // If it fails with "no such column: rowid", the table is WITHOUT ROWID
-    let sql = format!("SELECT rowid FROM \"{}\" LIMIT 0", table_name);
+    let sql = format!("SELECT rowid FROM {} LIMIT 0", quoted(table_name));
     let sql_cstr = match std::ffi::CString::new(sql) {
         Ok(s) => s,
         Err(_) => return false,
@@ -165,7 +166,7 @@ impl ZstdVTab {
             .to_vec();
         let columns: Vec<String> = self
             .pk_indexes()
-            .map(|i| format!("\"{}\" = ?", self.all_columns[i].0))
+            .map(|i| format!("{} = ?", quoted(&self.all_columns[i].0)))
             .collect();
         Ok((columns.join(" AND "), key))
     }
@@ -278,7 +279,7 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             .iter()
             .map(|name| {
                 let known = conn
-                    .prepare(&format!("SELECT '' = '' COLLATE \"{name}\""))
+                    .prepare(&format!("SELECT '' = '' COLLATE {}", quoted(name)))
                     .is_ok();
                 if known {
                     name.clone()
@@ -370,7 +371,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         let col_names: Vec<_> = self
             .all_columns
             .iter()
-            .map(|(name, _)| format!("\"{}\"", name))
+            .map(|(name, _)| quoted(name))
             .collect();
         let placeholders = vec!["?"; col_names.len()].join(", ");
 
@@ -378,15 +379,15 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         // For all other modes, use plain INSERT and handle errors
         let sql = if conflict_mode == ConflictMode::Replace {
             format!(
-                "INSERT OR REPLACE INTO \"{}\" ({}) VALUES ({})",
-                self.underlying_table,
+                "INSERT OR REPLACE INTO {} ({}) VALUES ({})",
+                quoted(&self.underlying_table),
                 col_names.join(", "),
                 placeholders
             )
         } else {
             format!(
-                "INSERT INTO \"{}\" ({}) VALUES ({})",
-                self.underlying_table,
+                "INSERT INTO {} ({}) VALUES ({})",
+                quoted(&self.underlying_table),
                 col_names.join(", "),
                 placeholders
             )
@@ -435,8 +436,9 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     fn delete(&mut self, arg: ValueRef<'_>) -> Result<()> {
         let (condition, key) = self.row_condition(arg.as_i64()?)?;
         let sql = format!(
-            "DELETE FROM \"{}\" WHERE {}",
-            self.underlying_table, condition
+            "DELETE FROM {} WHERE {}",
+            quoted(&self.underlying_table),
+            condition
         );
         let conn = unsafe { Connection::from_handle(self.db_handle)? };
         conn.execute(&sql, rusqlite::params_from_iter(key))?;
@@ -453,7 +455,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         let mut set_clauses: Vec<String> = self
             .all_columns
             .iter()
-            .map(|(name, _)| format!("\"{}\" = ?", name))
+            .map(|(name, _)| format!("{} = ?", quoted(name)))
             .collect();
         if !self.is_without_rowid && old_rowid != new_rowid {
             set_clauses.push("rowid = ?".to_string());
@@ -465,8 +467,8 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         );
 
         let sql = format!(
-            "UPDATE \"{}\" SET {} WHERE {}",
-            self.underlying_table,
+            "UPDATE {} SET {} WHERE {}",
+            quoted(&self.underlying_table),
             set_clauses.join(", "),
             condition
         );
@@ -491,11 +493,12 @@ fn build_schema_ddl(
         .iter()
         .zip(collations)
         .map(|((name, col_type), collation)| {
+            let (name_sql, collation) = (quoted(name), quoted(collation));
             // Only add PRIMARY KEY inline for single-column primary keys
             if pk_columns.len() == 1 && pk_columns.contains(name) {
-                format!("\"{name}\" {col_type} PRIMARY KEY COLLATE \"{collation}\"")
+                format!("{name_sql} {col_type} PRIMARY KEY COLLATE {collation}")
             } else {
-                format!("\"{name}\" {col_type} COLLATE \"{collation}\"")
+                format!("{name_sql} {col_type} COLLATE {collation}")
             }
         })
         .collect();
@@ -508,7 +511,7 @@ fn build_schema_ddl(
         // Composite primary key - add PRIMARY KEY constraint at table level
         let pk_list = pk_columns
             .iter()
-            .map(|name| format!("\"{}\"", name))
+            .map(|name| quoted(name))
             .collect::<Vec<_>>()
             .join(", ");
         format!(

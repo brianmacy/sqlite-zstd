@@ -49,12 +49,14 @@
 //! - Space savings: 60-99% depending on data type
 
 mod compression;
+mod sql_name;
 mod vtab;
 
 use compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker, decompress_with_marker};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, Result};
+use sql_name::{quoted, quoted_column};
 
 #[cfg(feature = "loadable_extension")]
 use rusqlite::ffi;
@@ -68,6 +70,11 @@ const CONFIG_TABLE: &str = "_zstd_config";
 
 /// Prefix for renamed tables
 const TABLE_PREFIX: &str = "_zstd_";
+
+/// Functions that change or inspect tables run only when called directly, never from a view or trigger that came with
+/// the database file.
+const MANAGEMENT_FLAGS: FunctionFlags =
+    FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DIRECTONLY);
 
 // =============================================================================
 // Low-level SQL Function Implementations (without marker byte)
@@ -271,7 +278,11 @@ fn zstd_enable_impl(
 
         // Rename original table to underlying table
         conn.execute(
-            &format!("ALTER TABLE \"{}\" RENAME TO \"{}\"", table, raw_table),
+            &format!(
+                "ALTER TABLE {} RENAME TO {}",
+                quoted(table),
+                quoted(&raw_table)
+            ),
             [],
         )
         .map_err(|e| format!("failed to rename table: {}", e))?;
@@ -297,8 +308,11 @@ fn zstd_enable_impl(
         // Format: CREATE VIRTUAL TABLE name USING zstd(underlying, cols, schema)
         // Note: Don't use quotes around arguments - they become part of the argument value!
         let create_vtab = format!(
-            "CREATE VIRTUAL TABLE \"{}\" USING zstd({}, {}, {})",
-            table, raw_table, compressed_cols_str, schema_str
+            "CREATE VIRTUAL TABLE {} USING zstd({}, {}, {})",
+            quoted(table),
+            raw_table,
+            compressed_cols_str,
+            schema_str
         );
         conn.execute(&create_vtab, [])
             .map_err(|e| format!("failed to create virtual table: {}", e))?;
@@ -408,8 +422,9 @@ fn zstd_disable_impl(
                 // Decompress the column in the underlying table
                 conn.execute(
                     &format!(
-                        "UPDATE \"{}\" SET \"{}\" = zstd_decompress_marked(\"{}\")",
-                        raw_table, col, col
+                        "UPDATE {} SET {name} = zstd_decompress_marked({name})",
+                        quoted(&raw_table),
+                        name = quoted(col)
                     ),
                     [],
                 )
@@ -423,7 +438,7 @@ fn zstd_disable_impl(
                 let all_columns_with_pk = get_all_columns_with_pk(conn, &raw_table)?;
 
                 // Drop existing virtual table
-                conn.execute(&format!("DROP TABLE \"{}\"", table), [])
+                conn.execute(&format!("DROP TABLE {}", quoted(table)), [])
                     .map_err(|e| format!("failed to drop virtual table: {}", e))?;
 
                 // Build new schema string with PK info (use | delimiter)
@@ -443,8 +458,11 @@ fn zstd_disable_impl(
 
                 // Recreate virtual table
                 let create_vtab = format!(
-                    "CREATE VIRTUAL TABLE \"{}\" USING zstd({}, {}, {})",
-                    table, raw_table, compressed_cols_str, schema_str
+                    "CREATE VIRTUAL TABLE {} USING zstd({}, {}, {})",
+                    quoted(table),
+                    raw_table,
+                    compressed_cols_str,
+                    schema_str
                 );
                 conn.execute(&create_vtab, [])
                     .map_err(|e| format!("failed to recreate virtual table: {}", e))?;
@@ -497,8 +515,9 @@ fn zstd_disable_table(
     for col in &columns {
         conn.execute(
             &format!(
-                "UPDATE \"{}\" SET \"{}\" = zstd_decompress_marked(\"{}\")",
-                raw_table, col, col
+                "UPDATE {} SET {name} = zstd_decompress_marked({name})",
+                quoted(raw_table),
+                name = quoted(col)
             ),
             [],
         )
@@ -506,12 +525,16 @@ fn zstd_disable_table(
     }
 
     // Drop virtual table
-    conn.execute(&format!("DROP TABLE IF EXISTS \"{}\"", table), [])
+    conn.execute(&format!("DROP TABLE IF EXISTS {}", quoted(table)), [])
         .map_err(|e| format!("failed to drop virtual table: {}", e))?;
 
     // Rename underlying table back to original name
     conn.execute(
-        &format!("ALTER TABLE \"{}\" RENAME TO \"{}\"", raw_table, table),
+        &format!(
+            "ALTER TABLE {} RENAME TO {}",
+            quoted(raw_table),
+            quoted(table)
+        ),
         [],
     )
     .map_err(|e| format!("failed to rename table: {}", e))?;
@@ -582,8 +605,9 @@ fn zstd_stats_impl(conn: &Connection, table: &str) -> std::result::Result<String
         let compressed_size: i64 = conn
             .query_row(
                 &format!(
-                    "SELECT COALESCE(SUM(LENGTH(\"{}\")), 0) FROM \"{}\"",
-                    col, raw_table
+                    "SELECT COALESCE(SUM(LENGTH({})), 0) FROM {}",
+                    quoted_column(&raw_table, col),
+                    quoted(&raw_table)
                 ),
                 [],
                 |row| row.get(0),
@@ -594,8 +618,9 @@ fn zstd_stats_impl(conn: &Connection, table: &str) -> std::result::Result<String
         let decompressed_size: i64 = conn
             .query_row(
                 &format!(
-                    "SELECT COALESCE(SUM(LENGTH(zstd_decompress_marked(\"{}\"))), 0) FROM \"{}\"",
-                    col, raw_table
+                    "SELECT COALESCE(SUM(LENGTH(zstd_decompress_marked({}))), 0) FROM {}",
+                    quoted_column(&raw_table, col),
+                    quoted(&raw_table)
                 ),
                 [],
                 |row| row.get(0),
@@ -782,7 +807,7 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     )?;
 
     // zstd_enable(table) or zstd_enable(table, col1, col2, ...)
-    conn.create_scalar_function("zstd_enable", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    conn.create_scalar_function("zstd_enable", -1, MANAGEMENT_FLAGS, |ctx| {
         let arg_count = ctx.len();
         if arg_count < 1 {
             return Err(rusqlite::Error::UserFunctionError(
@@ -811,7 +836,7 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     })?;
 
     // zstd_disable(table) or zstd_disable(table, column)
-    conn.create_scalar_function("zstd_disable", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    conn.create_scalar_function("zstd_disable", -1, MANAGEMENT_FLAGS, |ctx| {
         let arg_count = ctx.len();
         if !(1..=2).contains(&arg_count) {
             return Err(rusqlite::Error::UserFunctionError(
@@ -836,7 +861,7 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     })?;
 
     // zstd_columns(table)
-    conn.create_scalar_function("zstd_columns", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    conn.create_scalar_function("zstd_columns", 1, MANAGEMENT_FLAGS, |ctx| {
         let table: String = ctx.get(0)?;
 
         // Safety: We're within a scalar function context, connection is valid
@@ -849,7 +874,7 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
     })?;
 
     // zstd_stats(table)
-    conn.create_scalar_function("zstd_stats", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    conn.create_scalar_function("zstd_stats", 1, MANAGEMENT_FLAGS, |ctx| {
         let table: String = ctx.get(0)?;
 
         // Safety: We're within a scalar function context, connection is valid

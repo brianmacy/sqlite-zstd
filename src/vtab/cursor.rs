@@ -12,6 +12,7 @@ use std::os::raw::c_int;
 use super::raw_value::RawValue;
 use super::zstd_vtab::ZstdVTab;
 use crate::compression::decompress_with_marker;
+use crate::sql_name::{quoted, quoted_column};
 
 /// True when `column = value` with a bound value finds every row the original condition matches.
 ///
@@ -155,7 +156,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             self.vtab
                 .all_columns
                 .iter()
-                .map(|(name, _)| format!("\"{}\"", name))
+                .map(|(name, _)| quoted_column(&self.vtab.underlying_table, name))
                 .collect::<Vec<_>>()
                 .join(", ")
         } else {
@@ -165,7 +166,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
                     self.vtab
                         .all_columns
                         .iter()
-                        .map(|(name, _)| format!("\"{}\"", name)),
+                        .map(|(name, _)| quoted_column(&self.vtab.underlying_table, name)),
                 )
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -179,21 +180,26 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             .filter_map(|(column, value)| {
                 let (name, declared_type) =
                     self.vtab.all_columns.get(column.parse::<usize>().ok()?)?;
-                compares_like_sqlite(declared_type, value)
-                    .then(|| (format!("\"{name}\" = ?"), value))
+                compares_like_sqlite(declared_type, value).then(|| {
+                    (
+                        format!("{} = ?", quoted_column(&self.vtab.underlying_table, name)),
+                        value,
+                    )
+                })
             })
             .unzip();
 
         let sql = if where_clauses.is_empty() {
             format!(
-                "SELECT {} FROM \"{}\"",
-                col_list, self.vtab.underlying_table
+                "SELECT {} FROM {}",
+                col_list,
+                quoted(&self.vtab.underlying_table)
             )
         } else {
             format!(
-                "SELECT {} FROM \"{}\" WHERE {}",
+                "SELECT {} FROM {} WHERE {}",
                 col_list,
-                self.vtab.underlying_table,
+                quoted(&self.vtab.underlying_table),
                 where_clauses.join(" AND ")
             )
         };

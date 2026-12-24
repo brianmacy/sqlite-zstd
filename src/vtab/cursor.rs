@@ -9,9 +9,11 @@ use rusqlite::vtab::{Context, VTabCursor, sqlite3_vtab_cursor};
 use std::marker::PhantomData;
 use std::os::raw::c_int;
 
+use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::zstd_vtab::ZstdVTab;
 use crate::compression::decompress_with_marker;
+use crate::sql_name::{quoted, quoted_column};
 
 /// True when `column = value` with a bound value finds every row the original condition matches.
 ///
@@ -155,7 +157,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             self.vtab
                 .all_columns
                 .iter()
-                .map(|(name, _)| format!("\"{}\"", name))
+                .map(|(name, _)| quoted_column(&self.vtab.underlying_table, name))
                 .collect::<Vec<_>>()
                 .join(", ")
         } else {
@@ -165,7 +167,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
                     self.vtab
                         .all_columns
                         .iter()
-                        .map(|(name, _)| format!("\"{}\"", name)),
+                        .map(|(name, _)| quoted_column(&self.vtab.underlying_table, name)),
                 )
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -179,21 +181,26 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             .filter_map(|(column, value)| {
                 let (name, declared_type) =
                     self.vtab.all_columns.get(column.parse::<usize>().ok()?)?;
-                compares_like_sqlite(declared_type, value)
-                    .then(|| (format!("\"{name}\" = ?"), value))
+                compares_like_sqlite(declared_type, value).then(|| {
+                    (
+                        format!("{} = ?", quoted_column(&self.vtab.underlying_table, name)),
+                        value,
+                    )
+                })
             })
             .unzip();
 
         let sql = if where_clauses.is_empty() {
             format!(
-                "SELECT {} FROM \"{}\"",
-                col_list, self.vtab.underlying_table
+                "SELECT {} FROM {}",
+                col_list,
+                quoted(&self.vtab.underlying_table)
             )
         } else {
             format!(
-                "SELECT {} FROM \"{}\" WHERE {}",
+                "SELECT {} FROM {} WHERE {}",
                 col_list,
-                self.vtab.underlying_table,
+                quoted(&self.vtab.underlying_table),
                 where_clauses.join(" AND ")
             )
         };
@@ -233,6 +240,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
 
     fn next(&mut self) -> Result<()> {
         let stmt = self.statement()?;
+        let _nested = Nested::enter()?;
         match unsafe { ffi::sqlite3_step(stmt) } {
             ffi::SQLITE_ROW => self.eof = false,
             ffi::SQLITE_DONE => self.eof = true,
@@ -252,8 +260,11 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
 
     fn column(&self, ctx: &mut Context, col: c_int) -> Result<()> {
         let col = col as usize;
+        // A crafted column type can declare more columns than the definition lists
+        let (name, _) = self.vtab.all_columns.get(col).ok_or_else(|| {
+            rusqlite::Error::ModuleError(format!("column {col} is not in the definition"))
+        })?;
         let value = self.stored_value(col)?;
-        let (name, _) = &self.vtab.all_columns[col];
 
         let result = match value {
             ValueRef::Blob(blob)

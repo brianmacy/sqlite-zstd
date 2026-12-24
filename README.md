@@ -129,6 +129,12 @@ SELECT zstd_stats('documents');
 -- Returns per-column stats: original size, compressed size, ratio
 ```
 
+`zstd_enable`, `zstd_disable`, `zstd_columns` and `zstd_stats` only run when called directly. SQLite refuses them inside
+views and triggers, so a database file from someone else cannot call them.
+
+`zstd_enable` refuses a table if a column name or type has a `:`, a `|`, a comma outside parentheses, unmatched
+parentheses, or a space at either end.
+
 ## Low-Level Functions
 
 For manual control, these functions are also available:

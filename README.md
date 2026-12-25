@@ -195,9 +195,11 @@ VALUES (1, 'Will be ignored', 'If id=1 exists');
 
 -- Other conflict modes
 INSERT OR ABORT ...   -- Abort the current statement (default)
-INSERT OR FAIL ...    -- Continue after error
+INSERT OR FAIL ...    -- Stop with an error, keeping the rows already written
 INSERT OR ROLLBACK ...  -- Rollback the entire transaction
 ```
+
+`UPDATE OR ...` takes the same clauses. `tests/writes.rs` compares each with a plain table.
 
 **Note:** Modern UPSERT syntax (`INSERT ... ON CONFLICT DO NOTHING`) is not supported for virtual tables due to a SQLite limitation. Use `INSERT OR IGNORE` instead - they are functionally equivalent. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for details.
 

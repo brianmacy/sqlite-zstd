@@ -81,16 +81,22 @@ fn quoted_text(sql: &str, open: char) -> (usize, String) {
     (sql.len(), text)
 }
 
-/// `sql` with the name `to` in place of each name `from`. Strings are left alone.
+/// `sql` with the name `to` in place of each name `from`. Strings are left alone, but not a table name in single
+/// quotes, which SQLite accepts too.
 pub(crate) fn rename(sql: &str, from: &str, to: &str) -> String {
     let mut renamed = String::with_capacity(sql.len());
     let mut copied = 0;
+    let mut names_table = false;
     for token in tokens(sql) {
-        if token.is(from) && token.quote != Some('\'') {
+        if token.is(from) && (token.quote != Some('\'') || names_table) {
             renamed.push_str(&sql[copied..token.range.start]);
             renamed.push_str(&quoted(to));
             copied = token.range.end;
         }
+        names_table = token.quote.is_none()
+            && ["FROM", "JOIN", "INTO", "UPDATE", "."]
+                .iter()
+                .any(|before| token.is(before));
     }
     renamed.push_str(&sql[copied..]);
     renamed
@@ -151,6 +157,10 @@ mod tests {
         assert_eq!(
             rename("SELECT é.a, 'b' FROM [b] é, B, bb, x.\"b\" -- b", "b", "to"),
             "SELECT é.a, 'b' FROM \"to\" é, \"to\", bb, x.\"to\" -- b"
+        );
+        assert_eq!(
+            rename("SELECT 'b' FROM 'b' JOIN main.'B' ON x = 'b'", "b", "to"),
+            "SELECT 'b' FROM \"to\" JOIN main.\"to\" ON x = 'b'"
         );
     }
 

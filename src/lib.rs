@@ -59,7 +59,10 @@ mod vtab;
 use compression::{
     DEFAULT_COMPRESSION_LEVEL, compress_with_marker, decompress, decompress_with_marker,
 };
-use dependents::{create_on, drop_all, restore_all_but_own, trigger_that_uses, views_and_triggers};
+use dependents::{
+    Dependent, check_usable, create_on, drop_all, restore_all_but_own, trigger_that_omits,
+    trigger_that_uses, usable, views_and_triggers,
+};
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
@@ -171,6 +174,47 @@ fn get_all_columns_with_pk(
     }
 
     Ok(columns)
+}
+
+/// The columns of a table that have a default other than NULL.
+fn columns_with_default(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA {DATABASE}.table_info({})", quoted(table)))?;
+    let defaults = stmt.query_map([], |row| Ok((row.get(1)?, row.get(4)?)))?;
+    defaults
+        .filter_map(|column: Result<(String, Option<String>)>| match column {
+            Ok((name, Some(default))) if !default.eq_ignore_ascii_case("NULL") => Some(Ok(name)),
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        })
+        .collect()
+}
+
+/// Checks that the triggers will do the same once the table is compressed, as far as their text tells.
+fn check_triggers(
+    conn: &Connection,
+    table: &str,
+    dependents: &[Dependent],
+    compressed: &[String],
+) -> std::result::Result<(), String> {
+    let failed = |e| format!("failed to read triggers: {e}");
+    if let Some((trigger, column)) =
+        trigger_that_uses(conn, dependents, table, compressed).map_err(failed)?
+    {
+        return Err(format!(
+            "trigger '{trigger}' uses compressed column '{column}' through new or old, where it is still compressed. \
+             Write zstd_decompress_marked(new.{column}) in the trigger, which also works on plain text"
+        ));
+    }
+    let defaults = columns_with_default(conn, table).map_err(failed)?;
+    if let Some((trigger, column)) =
+        trigger_that_omits(conn, dependents, table, &defaults).map_err(failed)?
+    {
+        return Err(format!(
+            "trigger '{trigger}' inserts into '{table}' without column '{column}', and a compressed table does not \
+             fill in its default. Name the column and its value in the trigger"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a column of this type can be compressed: TEXT, CLOB or CLOB(n).
@@ -356,12 +400,8 @@ fn zstd_enable_impl(
 
     let dependents =
         views_and_triggers(conn).map_err(|e| format!("failed to read views and triggers: {e}"))?;
-    if let Some((trigger, column)) = trigger_that_uses(&dependents, table, &compress_columns) {
-        return Err(format!(
-            "trigger '{trigger}' uses compressed column '{column}' through new or old, where it is still compressed. \
-             Write zstd_decompress_marked(new.{column}) in the trigger, which also works on plain text"
-        ));
-    }
+    check_triggers(conn, table, &dependents, &compress_columns)?;
+    let working = usable(conn, &dependents);
 
     // Create config table
     ensure_config_table(conn)?;
@@ -386,6 +426,7 @@ fn zstd_enable_impl(
             .map_err(|e| format!("failed to create virtual table: {}", e))?;
         restore_all_but_own(conn, &dependents, &raw_table)
             .map_err(|e| format!("failed to restore views and triggers: {e}"))?;
+        check_usable(conn, &working)?;
 
         // Store config
         for col in &compress_columns {
@@ -550,6 +591,7 @@ fn zstd_disable_table(
     // does not once it is dropped
     let dependents =
         views_and_triggers(conn).map_err(|e| format!("failed to read views and triggers: {e}"))?;
+    let working = usable(conn, &dependents);
     drop_all(conn, &dependents).map_err(|e| format!("failed to drop views and triggers: {e}"))?;
 
     // Drop virtual table
@@ -571,6 +613,7 @@ fn zstd_disable_table(
     .map_err(|e| format!("failed to rename table: {}", e))?;
     create_on(conn, &dependents, raw_table, table)
         .map_err(|e| format!("failed to restore views and triggers: {e}"))?;
+    check_usable(conn, &working)?;
 
     // Remove from config
     conn.execute(
@@ -780,11 +823,14 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
         },
     )?;
 
-    // zstd_decompress_marked(blob) - with marker byte, used internally
+    // zstd_decompress_marked(blob) - with marker byte, used internally. It only reads its argument and its result is
+    // limited, so triggers may call it with trusted_schema=OFF
     conn.create_scalar_function(
         "zstd_decompress_marked",
         1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
         |ctx| {
             let data = ctx.get_raw(0);
             let data = match data {

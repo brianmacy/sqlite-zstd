@@ -274,3 +274,168 @@ fn a_trigger_on_the_table_reads_stored_values_by_name() {
     let read = "SELECT typeof(note) || zstd_decompress_marked(note) FROM log";
     assert_eq!(texts(&conn, read).unwrap(), [format!("blob{LONG}")]);
 }
+
+/// What a compressed table cannot do for a view or trigger that works is an error, and changes nothing.
+#[test]
+fn a_view_or_trigger_that_would_stop_working_is_refused() {
+    for (definition, expected) in [
+        (
+            "TRIGGER x AFTER INSERT ON source BEGIN INSERT INTO d (note) VALUES (new.note); END",
+            "trigger 'x' inserts into 'd' without column 'status'",
+        ),
+        (
+            "TEMP TRIGGER x AFTER INSERT ON source BEGIN REPLACE INTO \"D\" (id) SELECT 1; END",
+            "trigger 'x' inserts into 'd' without column 'status'",
+        ),
+        (
+            "TRIGGER x AFTER INSERT ON source BEGIN
+               INSERT INTO d (id, note, status) VALUES (1, new.note, '') ON CONFLICT (id) DO UPDATE SET note = '';
+             END",
+            "trigger 'x' would no longer work: UPSERT not implemented",
+        ),
+        (
+            "TRIGGER x AFTER UPDATE OF note ON source BEGIN SELECT up FROM d; END",
+            "trigger 'x' would no longer work: no such column: up",
+        ),
+        (
+            "TEMP TRIGGER x BEFORE UPDATE ON main.source BEGIN SELECT up FROM d; END",
+            "trigger 'x' would no longer work: no such column: up",
+        ),
+        (
+            "TRIGGER x INSTEAD OF DELETE ON all_d BEGIN SELECT up FROM d; END",
+            "trigger 'x' would no longer work: no such column: up",
+        ),
+        (
+            "VIEW x AS SELECT up FROM d",
+            "view 'x' would no longer work: no such column: up",
+        ),
+        (
+            "VIEW x AS SELECT note FROM d INDEXED BY by_status WHERE status = 'open'",
+            "view 'x' would no longer work: no such index: by_status",
+        ),
+    ] {
+        let conn = connection(&format!(
+            "CREATE TABLE d (id INTEGER PRIMARY KEY, note TEXT, status TEXT DEFAULT 'open', other TEXT DEFAULT NULL,
+                             up TEXT AS (upper(note)));
+             CREATE INDEX by_status ON d (status); INSERT INTO d (note) VALUES ('a');
+             CREATE TABLE source (note TEXT); CREATE VIEW all_d AS SELECT id, note FROM d;
+             CREATE {definition};"
+        ));
+        let before = definitions(&conn);
+        let error = texts(&conn, "SELECT zstd_enable('d', 'note')")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{definition}: {error}");
+        assert_eq!(definitions(&conn), before, "{definition}");
+        assert_eq!(texts(&conn, "SELECT up FROM d").unwrap(), ["A"]);
+    }
+}
+
+#[test]
+fn a_trigger_that_names_the_columns_with_defaults_works() {
+    let conn = connection(
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, note TEXT, status TEXT DEFAULT 'open');
+         CREATE TABLE source (note TEXT);
+         CREATE TRIGGER named AFTER INSERT ON source BEGIN INSERT INTO d (note, [Status]) VALUES (new.note, 'x'); END;
+         CREATE TRIGGER all_columns AFTER INSERT ON source BEGIN INSERT INTO d VALUES (NULL, new.note, 'y'); END;
+         CREATE TRIGGER own AFTER DELETE ON d BEGIN INSERT INTO d (note) VALUES ('own'); END;
+         SELECT zstd_enable('d', 'note'); INSERT INTO source VALUES ('a'); DELETE FROM d WHERE status = 'x';",
+    );
+    assert_eq!(
+        texts(&conn, "SELECT note || status FROM d ORDER BY 1").unwrap(),
+        ["ay", "ownopen"]
+    );
+}
+
+/// A temporary table of the same name takes the inserts of a temporary trigger.
+#[test]
+fn a_trigger_that_uses_another_table_of_the_name_is_no_obstacle() {
+    let conn = connection(
+        "ATTACH ':memory:' AS aux; CREATE TABLE aux.d (note TEXT); CREATE TABLE source (note TEXT);
+         CREATE TABLE d (note TEXT, status TEXT DEFAULT 'open'); CREATE TABLE log (note TEXT);
+         CREATE TEMP TRIGGER other AFTER INSERT ON aux.d BEGIN INSERT INTO log VALUES (new.note); END;
+         SELECT zstd_enable('d', 'note'); INSERT INTO aux.d VALUES ('a'); SELECT zstd_disable('d');
+         CREATE TEMP TABLE d (note TEXT, status TEXT DEFAULT 'temporary');
+         CREATE TEMP TRIGGER inserts AFTER INSERT ON source BEGIN INSERT INTO d (note) VALUES (new.note); END;
+         CREATE TEMP TRIGGER own AFTER INSERT ON d BEGIN INSERT INTO log VALUES (new.note); END;
+         SELECT zstd_enable('d', 'note'); INSERT INTO source VALUES ('b');",
+    );
+    assert_eq!(texts(&conn, "SELECT note FROM log").unwrap(), ["a", "b"]);
+    assert_eq!(
+        texts(&conn, "SELECT status FROM temp.d").unwrap(),
+        ["temporary"]
+    );
+}
+
+/// A view that did not work before does not stop `zstd_disable`.
+#[test]
+fn disable_leaves_a_broken_view_as_it_is() {
+    let conn = connection(&format!(
+        "{} SELECT zstd_enable('t', 'note'); CREATE VIEW broken AS SELECT x FROM missing;
+         CREATE VIEW quoted AS SELECT zstd_decompress_marked(note) AS note FROM '_zstd_t';",
+        table()
+    ));
+    texts(&conn, "SELECT zstd_disable('t')").unwrap();
+    assert_eq!(
+        texts(&conn, "SELECT note FROM quoted").unwrap(),
+        ["short", LONG]
+    );
+    assert!(texts(&conn, "SELECT * FROM broken").is_err());
+}
+
+/// SQLite reads a table name in single quotes after a comma too. Such a view is not moved, so it is an error.
+#[test]
+fn disable_refuses_to_break_a_view() {
+    let conn = connection(&format!(
+        "{} SELECT zstd_enable('t', 'note'); CREATE TABLE one (x);
+         CREATE VIEW v AS SELECT tag FROM one, '_zstd_t';",
+        table()
+    ));
+    let error = texts(&conn, "SELECT zstd_disable('t')")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("view 'v' would no longer work"), "{error}");
+    assert!(texts(&conn, "SELECT tag FROM v").unwrap().is_empty());
+    assert_eq!(texts(&conn, "SELECT note FROM t").unwrap(), ["short", LONG]);
+}
+
+#[test]
+fn triggers_keep_their_order() {
+    let conn = connection(&format!(
+        "{} CREATE TABLE source (id INTEGER); CREATE TABLE log (note TEXT);
+         CREATE TRIGGER a AFTER INSERT ON source BEGIN INSERT INTO log VALUES ('a'); END;
+         CREATE TRIGGER b AFTER INSERT ON source BEGIN INSERT INTO log SELECT 'b' FROM t WHERE id = 1; END;
+         CREATE TRIGGER c AFTER INSERT ON source BEGIN INSERT INTO log VALUES ('c'); END;",
+        table()
+    ));
+    let order = || {
+        conn.execute_batch("DELETE FROM log; INSERT INTO source VALUES (1);")
+            .unwrap();
+        texts(&conn, "SELECT note FROM log ORDER BY rowid").unwrap()
+    };
+    let before = order();
+    in_every_state(&conn, |state| assert_eq!(order(), before, "{state}"));
+}
+
+#[test]
+fn views_and_triggers_work_without_a_trusted_schema() {
+    let conn = connection(&format!(
+        "PRAGMA trusted_schema = OFF; {} CREATE TABLE source (note TEXT); CREATE TABLE log (note TEXT);
+         CREATE VIEW v AS SELECT note FROM t WHERE id = 1;
+         CREATE TRIGGER copy AFTER INSERT ON source BEGIN UPDATE t SET note = new.note WHERE id = 1; END;
+         CREATE TRIGGER own AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (zstd_decompress_marked(new.note)); END;",
+        table()
+    ));
+    in_every_state(&conn, |state| {
+        conn.execute_batch(&format!(
+            "DELETE FROM log; INSERT INTO source VALUES ('{LONG}');"
+        ))
+        .unwrap_or_else(|e| panic!("{state}: {e}"));
+        for from in ["v", "log"] {
+            assert_eq!(
+                texts(&conn, &format!("SELECT note FROM {from}")).unwrap(),
+                [LONG]
+            );
+        }
+    });
+}

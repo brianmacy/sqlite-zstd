@@ -223,7 +223,9 @@ With SQLite older than 3.35, a call stopped by `sqlite3_interrupt` can leave the
 
 ## Views and Triggers
 
-Views, and triggers on other tables, keep using the compressed table and see its text. `zstd_enable` and `zstd_disable` create some of them again for this.
+Views, and triggers on other tables, keep using the compressed table and see its text. `zstd_enable` and `zstd_disable` create some of them again for this. Both return an error and change nothing if a view or trigger that works would stop working. For `zstd_enable` this is so if one uses `ON CONFLICT ... DO UPDATE` on the table, one of its generated columns, or `INDEXED BY`.
+
+A virtual table does not fill in defaults, so `zstd_enable` also returns an error if a trigger on another table inserts into the table without naming every column that has a `DEFAULT`. Name the column and its value in the trigger.
 
 A trigger **on** the compressed table belongs to the underlying table `_zstd_<table>`, because SQLite allows no triggers on a virtual table. It sees what is stored:
 

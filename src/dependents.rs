@@ -8,6 +8,15 @@ use rusqlite::{Connection, Result};
 use crate::sql_name::{quoted, quoted_table};
 use crate::sql_text::{Token, rename, tokens};
 
+/// The statement that starts a trigger, and its table as `CREATE TRIGGER` names it.
+struct TriggerOn {
+    event: String,
+    /// The first column of `UPDATE OF`
+    column: Option<String>,
+    database: Option<String>,
+    table: String,
+}
+
 /// A view or trigger.
 #[derive(Clone)]
 pub(crate) struct Dependent {
@@ -24,8 +33,60 @@ impl Dependent {
         (self.database, &self.kind, &self.name) == (other.database, &other.kind, &other.name)
     }
 
-    fn is_trigger_on(&self, table: &str) -> bool {
-        self.kind == "trigger" && self.table.eq_ignore_ascii_case(table)
+    /// Whether this is a trigger on a table in main. A temporary trigger can be on a table of any database.
+    fn is_trigger_on(&self, conn: &Connection, table: &str) -> Result<bool> {
+        if self.kind != "trigger" || !self.table.eq_ignore_ascii_case(table) {
+            return Ok(false);
+        }
+        if self.database == "main" {
+            return Ok(true);
+        }
+        match self.trigger_on().and_then(|on| on.database) {
+            Some(database) => Ok(database.eq_ignore_ascii_case("main")),
+            None => Ok(!is_temporary(conn, table)?),
+        }
+    }
+
+    /// Reads `CREATE TRIGGER name [BEFORE|AFTER|INSTEAD OF] event [OF column, ...] ON [database.]table`.
+    fn trigger_on(&self) -> Option<TriggerOn> {
+        let tokens = tokens(&self.sql);
+        let is_word = |token: &Token, word: &str| token.quote.is_none() && token.is(word);
+        let event = (3..tokens.len()).find(|&at| {
+            ["INSERT", "UPDATE", "DELETE"]
+                .iter()
+                .any(|event| is_word(&tokens[at], event))
+        })?;
+        let on = (event..tokens.len()).find(|&at| is_word(&tokens[at], "ON"))?;
+        let has_columns = is_word(tokens.get(event + 1)?, "OF");
+        let is_qualified = is_word(tokens.get(on + 2)?, ".");
+        let name = |at: usize| tokens.get(at).map(|token| token.text.clone());
+        Some(TriggerOn {
+            event: tokens[event].text.to_uppercase(),
+            column: if has_columns { name(event + 2) } else { None },
+            database: if is_qualified { name(on + 1) } else { None },
+            table: name(if is_qualified { on + 3 } else { on + 1 })?,
+        })
+    }
+
+    /// Compiles a statement that uses the view or trigger, which SQLite does not do when it creates one.
+    fn compile(&self, conn: &Connection) -> Result<()> {
+        let sql = if self.kind == "view" {
+            format!("SELECT * FROM {}", quoted_table(self.database, &self.name))
+        } else {
+            let on = self.trigger_on().ok_or_else(|| {
+                rusqlite::Error::ModuleError(format!("cannot read trigger '{}'", self.name))
+            })?;
+            on.statement(conn, self.database)?
+        };
+        conn.prepare(&sql).map(|_| ())
+    }
+
+    /// Whether these are the same view, or triggers on the same table.
+    fn is_with(&self, other: &Self) -> bool {
+        self.is_same_object(other)
+            || (self.kind == "trigger"
+                && (self.database, &self.kind, &self.table)
+                    == (other.database, &other.kind, &other.table))
     }
 
     /// Dropping a view drops its triggers too, so this one may be gone already.
@@ -51,6 +112,46 @@ impl Dependent {
     }
 }
 
+impl TriggerOn {
+    /// A statement that starts the trigger, which is in `trigger_database`.
+    fn statement(&self, conn: &Connection, trigger_database: &str) -> Result<String> {
+        let database = match (&self.database, trigger_database) {
+            (Some(database), _) => Some(database.as_str()),
+            (None, "temp") => None,
+            (None, database) => Some(database),
+        };
+        let table = database.map_or_else(
+            || quoted(&self.table),
+            |database| quoted_table(database, &self.table),
+        );
+        Ok(match self.event.as_str() {
+            "INSERT" => format!("INSERT INTO {table} DEFAULT VALUES"),
+            "DELETE" => format!("DELETE FROM {table}"),
+            _ => {
+                let column = match &self.column {
+                    Some(column) => column.clone(),
+                    None => conn.query_row(
+                        "SELECT name FROM pragma_table_info(?1, ?2)",
+                        (&self.table, database),
+                        |row| row.get(0),
+                    )?,
+                };
+                format!("UPDATE {table} SET {} = NULL", quoted(&column))
+            }
+        })
+    }
+}
+
+/// Whether a name without a database is the one of a temporary table or view.
+fn is_temporary(conn: &Connection, name: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_temp_master
+                        WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
 /// All views and triggers that can use a table in main, each view before its triggers.
 pub(crate) fn views_and_triggers(conn: &Connection) -> Result<Vec<Dependent>> {
     let mut found = Vec::new();
@@ -74,6 +175,28 @@ pub(crate) fn views_and_triggers(conn: &Connection) -> Result<Vec<Dependent>> {
         }
     }
     Ok(found)
+}
+
+/// Those that work.
+pub(crate) fn usable(conn: &Connection, dependents: &[Dependent]) -> Vec<Dependent> {
+    let works = |d: &&Dependent| d.compile(conn).is_ok();
+    dependents.iter().filter(works).cloned().collect()
+}
+
+/// Returns an error that names the first of `dependents` that no longer works.
+pub(crate) fn check_usable(
+    conn: &Connection,
+    dependents: &[Dependent],
+) -> std::result::Result<(), String> {
+    let present =
+        views_and_triggers(conn).map_err(|e| format!("failed to read views and triggers: {e}"))?;
+    for now in &present {
+        if dependents.iter().any(|before| before.is_same_object(now)) {
+            now.compile(conn)
+                .map_err(|e| format!("{} '{}' would no longer work: {e}", now.kind, now.name))?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn drop_all(conn: &Connection, dependents: &[Dependent]) -> Result<()> {
@@ -104,36 +227,80 @@ pub(crate) fn create_on(
 }
 
 /// Undoes what renaming the table did to views and triggers. Triggers on the table itself stay with it: a virtual
-/// table cannot have any.
+/// table cannot have any. All triggers of another table are made again if one is, so they keep their order.
 pub(crate) fn restore_all_but_own(
     conn: &Connection,
     before: &[Dependent],
     raw_table: &str,
 ) -> Result<()> {
-    let mut changed = views_and_triggers(conn)?;
-    changed.retain(|now| {
-        !now.is_trigger_on(raw_table)
-            && before
+    let mut others = Vec::new();
+    for now in views_and_triggers(conn)? {
+        if !now.is_trigger_on(conn, raw_table)? {
+            others.push(now);
+        }
+    }
+    let changed: Vec<Dependent> = others
+        .iter()
+        .filter(|now| {
+            before
                 .iter()
                 .any(|old| old.is_same_object(now) && old.sql != now.sql)
-    });
-    drop_all(conn, &changed)?;
+        })
+        .cloned()
+        .collect();
+    others.retain(|now| changed.iter().any(|changed| changed.is_with(now)));
+    drop_all(conn, &others)?;
     create_missing(conn, before)
 }
 
 /// A trigger on `table`, and the one of `columns` that it uses through `new` or `old`.
 pub(crate) fn trigger_that_uses<'a>(
+    conn: &Connection,
     dependents: &'a [Dependent],
     table: &str,
     columns: &'a [String],
-) -> Option<(&'a str, &'a str)> {
-    let mut triggers = dependents.iter().filter(|d| d.is_trigger_on(table));
-    triggers.find_map(|trigger| {
+) -> Result<Option<(&'a str, &'a str)>> {
+    for trigger in dependents {
+        if trigger.is_trigger_on(conn, table)? {
+            let tokens = tokens(&trigger.sql);
+            if let Some(column) = columns.iter().find(|c| uses_stored_value(&tokens, c)) {
+                return Ok(Some((&trigger.name, column)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A trigger on another table that inserts into `table` without a value for one of `columns`, and that column.
+pub(crate) fn trigger_that_omits<'a>(
+    conn: &Connection,
+    dependents: &'a [Dependent],
+    table: &str,
+    columns: &'a [String],
+) -> Result<Option<(&'a str, &'a str)>> {
+    let is_shadowed = is_temporary(conn, table)?;
+    for trigger in dependents.iter().filter(|d| d.kind == "trigger") {
+        let inserts_elsewhere = trigger.database == "temp" && is_shadowed;
+        if inserts_elsewhere || trigger.is_trigger_on(conn, table)? {
+            continue;
+        }
         let tokens = tokens(&trigger.sql);
-        let mut columns = columns.iter();
-        columns
-            .find(|column| uses_stored_value(&tokens, column))
-            .map(|column| (trigger.name.as_str(), column.as_str()))
+        if let Some(column) = columns.iter().find(|c| omits_column(&tokens, table, c)) {
+            return Ok(Some((&trigger.name, column)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether there is an `INTO table (...)` without `column`.
+fn omits_column(tokens: &[Token], table: &str, column: &str) -> bool {
+    tokens.windows(3).enumerate().any(|(at, window)| {
+        let [into, name, open] = window else {
+            return false;
+        };
+        let is_insert = into.quote.is_none() && into.is("INTO") && name.is(table) && open.is("(");
+        let mut named = tokens[at + 3..].iter().take_while(|token| !token.is(")"));
+        is_insert && !named.any(|token| token.is(column))
     })
 }
 

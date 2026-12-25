@@ -60,6 +60,9 @@ pub struct ZstdVTab {
 /// only read for its length or type, which then gave NULL.
 const NO_CHANGE_VERSION: i32 = 3_037_000;
 
+/// SQLite 3.31.0 knows `SQLITE_VTAB_INNOCUOUS`; an older one returns an error for it.
+const INNOCUOUS_VERSION: i32 = 3_031_000;
+
 /// One term of the primary key.
 struct KeyTerm {
     /// Position in `all_columns`
@@ -303,6 +306,11 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
     ) -> Result<(String, Self)> {
         // SQLite then acts on the conflict mode of the statement when `insert` or `update` returns a constraint error
         db.config(rusqlite::vtab::VTabConfig::ConstraintSupport)?;
+        // The table only reaches rows of its own database that a view or trigger could name directly, so these may
+        // use it with trusted_schema=OFF
+        if rusqlite::version_number() >= INNOCUOUS_VERSION {
+            db.config(rusqlite::vtab::VTabConfig::Innocuous)?;
+        }
 
         // Parse arguments from CREATE VIRTUAL TABLE statement
         // Format: CREATE VIRTUAL TABLE name USING zstd(underlying, cols, schema)

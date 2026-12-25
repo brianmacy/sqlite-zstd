@@ -1,5 +1,9 @@
 //! Reads the text of the statements in `sqlite_master`, as far as needed to find names in it.
 
+use std::ops::Range;
+
+use crate::sql_name::quoted;
+
 /// A name, string, number or single character. Spaces and comments are left out.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Token {
@@ -7,6 +11,8 @@ pub(crate) struct Token {
     pub text: String,
     /// The opening quote, if it has one
     pub quote: Option<char>,
+    /// Where it is in the SQL, in bytes
+    pub range: Range<usize>,
 }
 
 impl Token {
@@ -19,8 +25,9 @@ impl Token {
 /// Splits SQL text the way SQLite does.
 pub(crate) fn tokens(sql: &str) -> Vec<Token> {
     let mut found = Vec::new();
-    let mut rest = sql;
-    while let Some(first) = rest.chars().next() {
+    let mut start = 0;
+    while let Some(first) = sql[start..].chars().next() {
+        let rest = &sql[start..];
         let length = match first {
             c if c.is_ascii_whitespace() => c.len_utf8(),
             '-' if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
@@ -30,6 +37,7 @@ pub(crate) fn tokens(sql: &str) -> Vec<Token> {
                 found.push(Token {
                     text,
                     quote: Some(first),
+                    range: start..start + length,
                 });
                 length
             }
@@ -42,11 +50,12 @@ pub(crate) fn tokens(sql: &str) -> Vec<Token> {
                 found.push(Token {
                     text: rest[..length].to_string(),
                     quote: None,
+                    range: start..start + length,
                 });
                 length
             }
         };
-        rest = &rest[length..];
+        start += length;
     }
     found
 }
@@ -70,6 +79,21 @@ fn quoted_text(sql: &str, open: char) -> (usize, String) {
         }
     }
     (sql.len(), text)
+}
+
+/// `sql` with the name `to` in place of each name `from`. Strings are left alone.
+pub(crate) fn rename(sql: &str, from: &str, to: &str) -> String {
+    let mut renamed = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for token in tokens(sql) {
+        if token.is(from) && token.quote != Some('\'') {
+            renamed.push_str(&sql[copied..token.range.start]);
+            renamed.push_str(&quoted(to));
+            copied = token.range.end;
+        }
+    }
+    renamed.push_str(&sql[copied..]);
+    renamed
 }
 
 /// Whether `sql` creates a compressed table that keeps its rows in `raw_table`.
@@ -119,6 +143,14 @@ mod tests {
             [
                 "SELECT", "a", ".", "b\"c", ",", "d e", ",", "f", ",", "it's", "+", "é1"
             ]
+        );
+    }
+
+    #[test]
+    fn test_rename() {
+        assert_eq!(
+            rename("SELECT é.a, 'b' FROM [b] é, B, bb, x.\"b\" -- b", "b", "to"),
+            "SELECT é.a, 'b' FROM \"to\" é, \"to\", bb, x.\"to\" -- b"
         );
     }
 

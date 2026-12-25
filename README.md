@@ -217,6 +217,7 @@ When you call `zstd_enable()`, the extension:
 2. Renames the original table (e.g., `documents` → `_zstd_documents`)
 3. Creates a virtual table with the original table name
 4. Stores configuration in `_zstd_config` table
+5. Points views and triggers that use the table at the virtual table; a trigger on the table itself moves to `_zstd_documents` and sees the stored values (see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#views-and-triggers))
 
 The virtual table:
 - Intercepts all INSERT/UPDATE operations to compress TEXT columns

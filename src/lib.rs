@@ -49,6 +49,7 @@
 //! - Space savings: 60-99% depending on data type
 
 mod compression;
+mod dependents;
 mod sql_index;
 mod sql_name;
 mod sql_text;
@@ -57,6 +58,7 @@ mod vtab;
 use compression::{
     DEFAULT_COMPRESSION_LEVEL, compress_with_marker, decompress, decompress_with_marker,
 };
+use dependents::{create_on, drop_all, restore_all_but_own, trigger_that_uses, views_and_triggers};
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
@@ -344,6 +346,15 @@ fn zstd_enable_impl(
         None => text_columns(table, &all_columns_with_pk, &keys)?,
     };
 
+    let dependents =
+        views_and_triggers(conn).map_err(|e| format!("failed to read views and triggers: {e}"))?;
+    if let Some((trigger, column)) = trigger_that_uses(&dependents, table, &compress_columns) {
+        return Err(format!(
+            "trigger '{trigger}' uses compressed column '{column}' through new or old, where it is still compressed. \
+             Write zstd_decompress_marked(new.{column}) in the trigger, which also works on plain text"
+        ));
+    }
+
     // Create config table
     ensure_config_table(conn)?;
 
@@ -369,6 +380,8 @@ fn zstd_enable_impl(
             create_vtab_sql(table, &raw_table, &compress_columns, &all_columns_with_pk)?;
         conn.execute(&create_vtab, [])
             .map_err(|e| format!("failed to create virtual table: {}", e))?;
+        restore_all_but_own(conn, &dependents, &raw_table)
+            .map_err(|e| format!("failed to restore views and triggers: {e}"))?;
 
         // Store config
         for col in &compress_columns {
@@ -554,6 +567,12 @@ fn zstd_disable_table(
         decompress_column(conn, raw_table, col)?;
     }
 
+    // SQLite does not rename a table while a view or trigger uses one that does not exist, as the compressed table
+    // does not once it is dropped
+    let dependents =
+        views_and_triggers(conn).map_err(|e| format!("failed to read views and triggers: {e}"))?;
+    drop_all(conn, &dependents).map_err(|e| format!("failed to drop views and triggers: {e}"))?;
+
     // Drop virtual table
     conn.execute(
         &format!("DROP TABLE IF EXISTS {}", quoted_table(DATABASE, table)),
@@ -571,6 +590,8 @@ fn zstd_disable_table(
         [],
     )
     .map_err(|e| format!("failed to rename table: {}", e))?;
+    create_on(conn, &dependents, raw_table, table)
+        .map_err(|e| format!("failed to restore views and triggers: {e}"))?;
 
     // Remove from config
     conn.execute(

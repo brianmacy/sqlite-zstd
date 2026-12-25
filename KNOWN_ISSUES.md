@@ -215,6 +215,18 @@ Reading a compressed value that is damaged, or that decompresses to more than th
 
 A compressed table made by hand with `CREATE VIRTUAL TABLE ... USING zstd(...)` must be in the same database as the table that stores its rows.
 
+## Views and Triggers
+
+Views, and triggers on other tables, keep using the compressed table and see its text. `zstd_enable` and `zstd_disable` create some of them again for this.
+
+A trigger **on** the compressed table belongs to the underlying table `_zstd_<table>`, because SQLite allows no triggers on a virtual table. It sees what is stored:
+
+- `zstd_enable` returns an error if such a trigger uses a compressed column as `new.content` or `old.content`. Write `zstd_decompress_marked(new.content)` in the trigger before you enable compression. This also works on plain text.
+- `zstd_enable` does not notice a trigger that reads a compressed column from the table by name, such as `INSERT INTO log SELECT content FROM documents WHERE id = new.id`. It would read the compressed value. Use `zstd_decompress_marked(content)` there too.
+- To add a trigger to a table that is already compressed, create it `ON _zstd_documents`.
+
+Earlier versions left views and triggers reading the compressed values. To repair such a file, run `zstd_disable` and then `zstd_enable` on the table.
+
 ## Dropping a Compressed Table
 
 `DROP TABLE docs` on a compressed table removes only the name. The rows stay in `_zstd_docs`, and `_zstd_config` still lists the columns. To drop a table for good, call `zstd_disable` first.

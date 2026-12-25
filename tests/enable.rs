@@ -1,6 +1,8 @@
 //! What `zstd_enable` compresses and what it refuses.
 
-use rusqlite::{Connection, Result};
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+use rusqlite::{Connection, Result, ffi};
 use sqlite_zstd::register_functions;
 
 const LONG: &str =
@@ -106,4 +108,54 @@ fn a_key_compressed_by_an_earlier_version_can_be_made_plain() {
             .is_err()
     );
     assert_eq!(text(&conn, "SELECT zstd_columns('t')").unwrap(), "note");
+}
+
+const STRICT: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT) STRICT;";
+
+/// A table in the file cannot stand in for the list of tables.
+#[test]
+fn a_strict_table_is_found_whatever_the_file_holds() {
+    let conn = connection(&format!(
+        "{STRICT} CREATE TABLE pragma_table_list (name TEXT, schema TEXT);"
+    ));
+    let error = text(&conn, "SELECT zstd_enable('t')")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is STRICT"), "{error}");
+}
+
+/// Refuses the action `table_list`, or lets it do nothing, as the value that `result` points to says.
+unsafe extern "C" fn hide_table_list(
+    result: *mut c_void,
+    action: c_int,
+    name: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+) -> c_int {
+    // SAFETY: SQLite passes the name of the pragma for this action
+    if action == ffi::SQLITE_PRAGMA && unsafe { CStr::from_ptr(name) } == c"table_list" {
+        // SAFETY: a number of the test, which outlives the hook
+        unsafe { *result.cast::<c_int>() }
+    } else {
+        ffi::SQLITE_OK
+    }
+}
+
+#[test]
+fn a_failed_check_for_strict_is_an_error() {
+    for mut result in [ffi::SQLITE_DENY, ffi::SQLITE_IGNORE] {
+        let conn = connection(STRICT);
+        // SAFETY: `result` lives longer than the connection uses it
+        unsafe {
+            let result = (&raw mut result).cast();
+            ffi::sqlite3_set_authorizer(conn.handle(), Some(hide_table_list), result);
+        }
+        let enabled = text(&conn, "SELECT zstd_enable('t')");
+        // SAFETY: removes the hook
+        unsafe { ffi::sqlite3_set_authorizer(conn.handle(), None, std::ptr::null_mut()) };
+        let error = enabled.unwrap_err().to_string();
+        assert!(error.contains("whether table 't' is STRICT"), "{error}");
+        conn.execute_batch("INSERT INTO t VALUES (1, 'a')").unwrap();
+    }
 }

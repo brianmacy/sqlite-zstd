@@ -240,6 +240,21 @@ fn create_vtab_sql(
 // Enable/Disable Functions
 // =============================================================================
 
+/// Whether a table is STRICT: it takes only text in a TEXT column, so every later write of text would fail.
+fn is_strict(conn: &Connection, table: &str) -> std::result::Result<bool, String> {
+    // A SQLite older than this has no STRICT tables, and ignores the pragma
+    const STRICT_VERSION: i32 = 3_037_000;
+    if rusqlite::version_number() < STRICT_VERSION {
+        return Ok(false);
+    }
+    conn.query_row(
+        &format!("PRAGMA {DATABASE}.table_list({})", quoted(table)),
+        [],
+        |row| row.get("strict"),
+    )
+    .map_err(|e| format!("failed to find out whether table '{table}' is STRICT: {e}"))
+}
+
 /// Checks that columns named for compression exist, are TEXT/CLOB and are not part of a key.
 fn check_columns(
     table: &str,
@@ -319,16 +334,7 @@ fn zstd_enable_impl(
         return Err(format!("table '{}' does not exist", table));
     }
 
-    // A STRICT table takes only text in a TEXT column, so every later write of text would fail. A SQLite too old to
-    // have this pragma has no STRICT tables either.
-    let is_strict: bool = conn
-        .query_row(
-            "SELECT strict FROM pragma_table_list WHERE schema = 'main' AND name = ?",
-            [table],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
-    if is_strict {
+    if is_strict(conn, table)? {
         return Err(format!(
             "table '{table}' is STRICT, which cannot hold compressed text"
         ));

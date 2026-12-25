@@ -52,7 +52,13 @@ pub struct ZstdVTab {
     /// Row ids of a table without a `rowid_name`
     row_keys: Mutex<RowKeys>,
     open_cursors: AtomicUsize,
+    /// Whether SQLite can be asked if an UPDATE leaves a column alone. If not, an UPDATE writes every column again.
+    pub(crate) knows_no_change: bool,
 }
+
+/// Oldest SQLite known to be right about the columns that an UPDATE does not set. 3.22.0 also said so of a column that is
+/// only read for its length or type, which then gave NULL.
+const NO_CHANGE_VERSION: i32 = 3_037_000;
 
 /// One term of the primary key.
 struct KeyTerm {
@@ -422,6 +428,7 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             collations,
             row_keys: Mutex::default(),
             open_cursors: AtomicUsize::new(0),
+            knows_no_change: rusqlite::version_number() >= NO_CHANGE_VERSION,
         };
 
         Ok((schema, vtab))
@@ -517,7 +524,8 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
 
         // A column the statement does not set must keep the value it has by now: an earlier row of the statement, a
         // trigger or a cascade may have changed it since it was read
-        let (mut columns, mut values) = self.columns_to_store(args, |i| !args.no_change(i))?;
+        let (mut columns, mut values) =
+            self.columns_to_store(args, |i| !(self.knows_no_change && args.no_change(i)))?;
         if let Some(name) = self.rowid_name.filter(|_| old_rowid != new_rowid) {
             columns.push(name.to_string());
             values.push(ToSqlOutput::Owned(Value::Integer(new_rowid)));

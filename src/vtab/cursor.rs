@@ -245,7 +245,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             rusqlite::Error::ModuleError(format!("column {col} is not in the definition"))
         })?;
         // An UPDATE that does not set this column: `update` is told so, and leaves it out
-        if ctx.no_change() {
+        if self.vtab.knows_no_change && ctx.no_change() {
             return Ok(());
         }
         let value = self.stored_value(col)?;

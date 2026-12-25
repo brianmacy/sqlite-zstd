@@ -74,6 +74,14 @@ SELECT * FROM documents;  -- content and metadata are automatically decompressed
 UPDATE documents SET content = 'Updated content' WHERE id = 1;
 ```
 
+### Rows From Before
+
+`zstd_enable` does not compress the rows that a table already has. A row's column is compressed when an `UPDATE` sets it. An `UPDATE` that only sets other columns leaves it as it was, so old rows do not become compressed over time (with SQLite older than 3.37 they do). To compress them all, set the column to itself:
+
+```sql
+UPDATE documents SET content = content;
+```
+
 ### Disable Compression
 
 ```sql

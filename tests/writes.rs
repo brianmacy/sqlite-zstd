@@ -630,3 +630,30 @@ fn test_a_row_is_found_through_the_key() {
         }
     }
 }
+
+/// Known effect (README.md): rows from before are compressed when a statement sets the column, not when it sets
+/// another one.
+#[test]
+fn test_old_rows_are_compressed_when_the_column_is_set() {
+    for (columns, _) in KEYED {
+        let conn = open(
+            &format!("CREATE TABLE t ({columns}; INSERT INTO t VALUES (1, 'a'), (2, '{LONG}');"),
+            Some("'note'"),
+        );
+        let stored = "SELECT typeof(note) FROM _zstd_t";
+        let types = |statement: &str| run(&conn, statement, stored).rows.concat();
+        let both = |name: &str| [Value::Text(name.into()), Value::Text(name.into())];
+        assert_eq!(
+            types("UPDATE t SET id = id + 10"),
+            both("text"),
+            "{columns}"
+        );
+        assert_eq!(types("UPDATE t SET note = note"), both("blob"), "{columns}");
+        assert_eq!(
+            run(&conn, "SELECT 1", "SELECT note FROM t ORDER BY id")
+                .rows
+                .concat(),
+            [Value::Text("a".into()), Value::Text(LONG.into())]
+        );
+    }
+}

@@ -288,14 +288,22 @@ const KEYED: [&str; 3] = [
 ];
 
 fn keyed(schema: &str) -> Connection {
-    tables(
-        &format!(
-            "{schema} CREATE INDEX {{t}}_k ON {{t}} (k); CREATE INDEX {{t}}_j ON {{t}} (j);
-             INSERT INTO {{t}} VALUES (1, 'r1', 10, 1, 'a'), (1, 'r2', 20, 2, 'b'), (2, 'r1', 30, 2, 'c'),
-                                      (3, 'r1', 10, 2, 'd');"
-        ),
-        "'note'",
+    let setup = format!(
+        "{schema} CREATE INDEX {{t}}_k ON {{t}} (k); CREATE INDEX {{t}}_j ON {{t}} (j);
+         INSERT INTO {{t}} VALUES (1, 'r1', 10, 1, 'a'), (1, 'r2', 20, 2, 'b'), (2, 'r1', 30, 2, 'c'),
+                                  (3, 'r1', 10, 2, 'd');"
+    );
+    if !schema.contains("KEY (note)") {
+        return tables(&setup, "'note'");
+    }
+    // zstd_enable refuses a key column, but a database from an earlier version may have one compressed
+    let conn = tables(&setup, "'b'");
+    conn.execute_batch(
+        "DROP TABLE packed;
+         CREATE VIRTUAL TABLE packed USING zstd(_zstd_packed, note, a:INTEGER|b:TEXT|k:INTEGER|j:INTEGER|note:TEXT:PK);",
     )
+    .unwrap();
+    conn
 }
 
 #[test]
@@ -472,4 +480,93 @@ fn test_custom_collation() {
     let conn = open(&path, false);
     assert_same(&conn, "SELECT * FROM {t} WHERE id = 1", 1);
     assert_same(&conn, "SELECT * FROM {t}", 3);
+}
+
+/// Primary keys that are not an alias of the rowid. SQLite would look for the index that belongs to such a key.
+const DECLARED_KEYS: [&str; 6] = [
+    "id TEXT PRIMARY KEY, note TEXT)",
+    "id BIGINT PRIMARY KEY, note TEXT)",
+    "id INTEGER, k TEXT, note TEXT, PRIMARY KEY (id, k))",
+    "id INTEGER, k TEXT, note TEXT, PRIMARY KEY (id, k)) WITHOUT ROWID",
+    "id TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID",
+    "id integer PRIMARY KEY, note TEXT)",
+];
+
+#[test]
+fn test_integrity_check_after_use() {
+    for columns in DECLARED_KEYS {
+        let key = if columns.contains(" k ") { "'k', " } else { "" };
+        let conn = tables(
+            &format!(
+                "CREATE TABLE {{t}} ({columns}; INSERT INTO {{t}} VALUES (1, {key}'a'), (2, {key}NULL);"
+            ),
+            "'note'",
+        );
+        assert_same(&conn, "SELECT * FROM {t}", 2);
+        assert_same(&conn, "SELECT id FROM {t} WHERE id = 2", 1);
+        for pragma in ["integrity_check", "quick_check"] {
+            let result = rows(&conn, &format!("PRAGMA {pragma}")).unwrap();
+            assert_eq!(result, [[Value::Text("ok".into())]], "{columns}");
+        }
+    }
+}
+
+/// A primary key that is unique in its own collation is not in the column's.
+#[test]
+fn test_distinct_on_a_key_with_its_own_collation() {
+    for schema in [
+        "k TEXT COLLATE NOCASE, n INTEGER, note TEXT, PRIMARY KEY (k COLLATE BINARY)) WITHOUT ROWID",
+        "k TEXT COLLATE NOCASE, n INTEGER, note TEXT, PRIMARY KEY (k COLLATE BINARY))",
+    ] {
+        let conn = tables(
+            &format!(
+                "CREATE TABLE {{t}} ({schema}; INSERT INTO {{t}} VALUES ('a', 1, 'x'), ('A', 1, 'y'), ('b', 1, 'z');"
+            ),
+            "'note'",
+        );
+        assert_same(&conn, "SELECT DISTINCT n FROM {t} WHERE k = 'a'", 1);
+        assert_same(
+            &conn,
+            "SELECT count(*) FROM (SELECT DISTINCT k FROM {t})",
+            1,
+        );
+        assert_same(&conn, "SELECT count(*) FROM {t} GROUP BY k", 2);
+        assert_same(
+            &conn,
+            "SELECT a.note, b.note FROM {t} a JOIN {t} b ON a.k = b.k",
+            5,
+        );
+    }
+}
+
+/// A foreign key must name the stored table; `zstd_enable` moves the ones that exist.
+#[test]
+fn test_foreign_key_to_a_compressed_table() {
+    let conn = tables(
+        "CREATE TABLE {t} (id TEXT PRIMARY KEY, note TEXT); INSERT INTO {t} VALUES ('a', 'x');
+         CREATE TABLE {t}_old (p TEXT REFERENCES {t} (id));",
+        "'note'",
+    );
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE stored (p TEXT REFERENCES _zstd_packed (id));
+         CREATE TABLE wrapped (p TEXT REFERENCES packed (id));",
+    )
+    .unwrap();
+    for child in ["packed_old", "stored"] {
+        conn.execute_batch(&format!("INSERT INTO {child} VALUES ('a')"))
+            .unwrap();
+        let broken = conn.execute_batch(&format!("INSERT INTO {child} VALUES ('b')"));
+        assert!(
+            broken
+                .unwrap_err()
+                .to_string()
+                .contains("FOREIGN KEY constraint failed")
+        );
+    }
+    let error = conn
+        .execute_batch("INSERT INTO wrapped VALUES ('a')")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("foreign key mismatch"), "{error}");
 }

@@ -10,3 +10,8 @@ pub(crate) fn quoted(name: &str) -> String {
 pub(crate) fn quoted_column(table: &str, column: &str) -> String {
     format!("{}.{}", quoted(table), quoted(column))
 }
+
+/// `database`.`table`. Without its database, SQLite would first look for the table in the temporary one, then in main.
+pub(crate) fn quoted_table(database: &str, table: &str) -> String {
+    format!("{}.{}", quoted(database), quoted(table))
+}

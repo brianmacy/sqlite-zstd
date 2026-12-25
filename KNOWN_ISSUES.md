@@ -172,9 +172,94 @@ A table whose columns use all three names of the rowid (`rowid`, `_rowid_` and `
 
 `zstd_enable` fails on a table that has a column without a type, and leaves the table as it was.
 
+## Keys, Indexes and Constraints on Compressed Columns
+
+Indexes and constraints of a table keep working on what is stored. For a compressed column that is the compressed value, and rows from before `zstd_enable` keep their plain text until they are written again. `zstd_enable` therefore refuses, or skips if you name no columns, every column of a `PRIMARY KEY` or a unique index. It does not look inside expressions, so do not compress a column that is used in:
+
+- a unique index on an expression, such as `lower(title)`, or the `WHERE` of a partial index
+- a `CHECK` constraint, such as `CHECK (length(title) < 100)`
+- a generated column
+
+Earlier versions compressed key columns, so a table from then can hold the same key twice. `SELECT zstd_disable('documents', 'title')` makes the column plain again. It fails if there are duplicates; find and remove those first:
+
+```sql
+SELECT title, count(*) FROM documents GROUP BY title HAVING count(*) > 1;
+```
+
+## BLOBs in a Compressed Column
+
+A compressed column is meant for text. Text is stored as a BLOB: the byte `00` and the text, or the byte `01` and the compressed text. A BLOB that you write is stored as it is, so:
+
+| BLOB | Result |
+|------|--------|
+| `01` followed by a damaged compressed (`zstd`) value, or one that is longer than the connection allows | `INSERT` and `UPDATE` return an error |
+| `00` followed by valid UTF-8, or `01` followed by an undamaged compressed text | Read back as that text, without the first byte. This is what the `_zstd_` tables hold, so values can be copied from there. |
+| Other valid UTF-8 | Read back as `TEXT` with the same bytes |
+| Anything else, such as an image | Read back unchanged |
+
+`zstd_enable` does not check the BLOBs that are already in a column. Reading one of the first kind is then an error. To find BLOBs before you compress a column:
+
+```sql
+SELECT count(*) FROM documents WHERE typeof(content) = 'blob';
+```
+
+`zstd_disable` returns an error while a column holds a BLOB of the first, third or fourth kind, and leaves the table compressed. Change those rows first, for example with `UPDATE documents SET content = CAST(content AS TEXT)`. BLOBs of the second kind become that text for good. Leave a column that holds BLOBs uncompressed.
+
 ## Damaged and Oversized Values
 
 Reading a compressed value that is damaged, or that decompresses to more than the connection's `SQLITE_LIMIT_LENGTH`, returns an error. SQLite's default limit is 1,000,000,000 bytes, and decompressing a value of that size takes about twice as much memory. An application that opens files from others can set a lower one with `sqlite3_limit`. `zstd_disable` fails while a table holds such a value; update or delete that row first.
+
+## Attached and Temporary Databases
+
+`zstd_enable`, `zstd_disable`, `zstd_columns` and `zstd_stats` work on the main database only. A compressed table in an attached database can be read and written; it uses the `_zstd_<table>` of its own database. To enable or disable compression there, open that file as the main database.
+
+A compressed table made by hand with `CREATE VIRTUAL TABLE ... USING zstd(...)` must be in the same database as the table that stores its rows.
+
+## Interrupted Calls
+
+`zstd_enable` and `zstd_disable` use a transaction of their own, so they return an error inside another one. If they fail, for example because another connection is reading and `COMMIT` times out, they roll back and leave the table as it was.
+
+With SQLite older than 3.35, a call stopped by `sqlite3_interrupt` can leave the transaction open. Run `ROLLBACK` after such an error, or everything the connection writes later stays uncommitted.
+
+## Views and Triggers
+
+Views, and triggers on other tables, keep using the compressed table and see its text. `zstd_enable` and `zstd_disable` create some of them again for this. Both return an error and change nothing if a view or trigger that works would stop working. For `zstd_enable` this is so if one uses `ON CONFLICT ... DO UPDATE` on the table, one of its generated columns, or `INDEXED BY`.
+
+A virtual table does not fill in defaults, so `zstd_enable` also returns an error if a trigger on another table inserts into the table without naming every column that has a `DEFAULT`. Name the column and its value in the trigger.
+
+A trigger **on** the compressed table belongs to the underlying table `_zstd_<table>`, because SQLite allows no triggers on a virtual table. It sees what is stored:
+
+- `zstd_enable` returns an error if such a trigger uses a compressed column as `new.content` or `old.content`. Write `zstd_decompress_marked(new.content)` in the trigger before you enable compression. This also works on plain text.
+- `zstd_enable` does not notice a trigger that reads a compressed column from the table by name, such as `INSERT INTO log SELECT content FROM documents WHERE id = new.id`. It would read the compressed value. Use `zstd_decompress_marked(content)` there too.
+- To add a trigger to a table that is already compressed, create it `ON _zstd_documents`.
+
+Earlier versions left views and triggers reading the compressed values. To repair such a file, run `zstd_disable` and then `zstd_enable` on the table.
+
+## Dropping a Compressed Table
+
+`DROP TABLE docs` on a compressed table removes only the name. The rows stay in `_zstd_docs`, and `_zstd_config` still lists the columns. To drop a table for good, call `zstd_disable` first.
+
+If it is already dropped, `zstd_disable` brings the table back with its rows:
+
+```sql
+SELECT zstd_disable('docs');
+```
+
+If another table has been created as `docs` since, `zstd_disable('docs')` and `zstd_enable('docs')` return an error. Move the new table out of the way first:
+
+```sql
+ALTER TABLE docs RENAME TO docs_new;
+SELECT zstd_disable('docs');
+```
+
+To delete the old rows instead:
+
+```sql
+DROP TABLE _zstd_docs;
+DELETE FROM _zstd_config WHERE table_name = 'docs';
+```
+
+A script that replaces a table (creates a new one, copies the rows, drops the old one and renames) has the same effect. Run `zstd_disable` before it and `zstd_enable` after it.
 
 ## Custom Collations
 
@@ -204,6 +289,18 @@ SELECT zstd_enable('records', 'data');
 -- Both columns are part of the primary key - works correctly
 INSERT OR IGNORE INTO records VALUES (1, 'KEY1', 'value');
 INSERT OR IGNORE INTO records VALUES (1, 'KEY1', 'duplicate'); -- Silently ignored
+```
+
+### Keys and Tools That Read the Schema
+
+The underlying table `_zstd_records` holds the primary key and its index. The compressed table itself only declares a key that is a single `INTEGER PRIMARY KEY` column. For every other key (composite, `TEXT`, `BIGINT`), `PRAGMA table_info('records')` shows no primary key and `PRAGMA index_list('records')` shows no index. Tools that need them can read `_zstd_records`.
+
+### Foreign Keys to a Compressed Table
+
+A foreign key must refer to the underlying table. `zstd_enable` changes the ones that exist. In a table created later, write the underlying name, or every write to it fails with `foreign key mismatch` while `PRAGMA foreign_keys` is on:
+
+```sql
+CREATE TABLE notes (doc_id INTEGER REFERENCES _zstd_documents (id));
 ```
 
 ## Summary

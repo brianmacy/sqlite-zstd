@@ -55,6 +55,10 @@ This is a SQLite loadable extension that provides transparent compression/decomp
 ### Key Components
 
 - **src/lib.rs**: Extension entry point, SQL function registration, zstd_enable/disable implementation
+- **src/sql_name.rs**, **src/sql_text.rs**: Quoted names for statements, and reading names out of the statements in `sqlite_master`
+- **src/dependents.rs**: Keeps views and triggers on the table when `zstd_enable` and `zstd_disable` rename it
+- **src/transaction.rs**: The transaction of `zstd_enable` and `zstd_disable`, which is rolled back also after `sqlite3_interrupt`
+- **src/sql_index.rs**: The keys and indexes of a table
 - **src/compression.rs**: Marker byte compression protocol (smart compression with MARKER_RAW/MARKER_COMPRESSED)
 - **src/vtab/**: Virtual table implementation
   - **zstd_vtab.rs**: ZstdVTab struct implementing VTab, CreateVTab, and UpdateVTab traits

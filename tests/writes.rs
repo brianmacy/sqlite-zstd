@@ -544,3 +544,116 @@ fn test_insert_with_a_given_rowid() {
         "SELECT rowid, * FROM t ORDER BY rowid",
     );
 }
+
+/// Keys that are equal in the column's collation but not in the primary key's, and the reverse. The last two list a
+/// column in another order than the table, and twice.
+const KEYS_WITH_A_COLLATION: [&str; 5] = [
+    "CREATE TABLE t (k TEXT COLLATE NOCASE, j INTEGER, note TEXT, PRIMARY KEY (k COLLATE BINARY)) WITHOUT ROWID;",
+    "CREATE TABLE t (k TEXT COLLATE NOCASE, note TEXT, rowid INT, _rowid_ INT, oid INT, j INTEGER,
+                     PRIMARY KEY (k COLLATE BINARY));",
+    "CREATE TABLE t (k TEXT, j INTEGER, note TEXT, PRIMARY KEY (k COLLATE RTRIM)) WITHOUT ROWID;",
+    "CREATE TABLE t (k TEXT COLLATE NOCASE, j INTEGER, note TEXT, PRIMARY KEY (j, k COLLATE BINARY)) WITHOUT ROWID;",
+    "CREATE TABLE t (k TEXT COLLATE NOCASE, j INTEGER, note TEXT, PRIMARY KEY (k, k COLLATE BINARY)) WITHOUT ROWID;",
+];
+
+#[test]
+fn test_key_with_its_own_collation() {
+    for schema in KEYS_WITH_A_COLLATION {
+        let rows = format!(
+            "{schema} INSERT INTO t (k, j, note) VALUES ('a', 1, 'lower'), ('A', 1, '{LONG}'), ('b', 2, 'other');"
+        );
+        for change in [
+            "UPDATE t SET note = 'changed' WHERE note = 'lower'",
+            "UPDATE t SET k = 'c' WHERE note = 'lower'",
+            "UPDATE OR REPLACE t SET k = 'b', j = 2 WHERE note = 'lower'",
+            "DELETE FROM t WHERE note = 'lower'",
+            "UPDATE t SET note = note || k",
+            "DELETE FROM t",
+        ] {
+            assert_same(
+                &rows,
+                "'note'",
+                &[(change, 0)],
+                "SELECT * FROM t ORDER BY note",
+            );
+        }
+    }
+}
+
+/// SQLITE_TRACE_STMT, whose type in the bindings depends on the platform
+const TRACE_STMT: std::os::raw::c_uint = 1;
+
+/// Collects the SQL of every statement that runs, also those that a compressed table runs.
+unsafe extern "C" fn record_sql(
+    _: std::os::raw::c_uint,
+    log: *mut std::ffi::c_void,
+    stmt: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: `log` is the vector of the test, and SQLite passes the running statement
+    unsafe {
+        let sql = std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_sql(stmt.cast()));
+        (*log.cast::<Vec<String>>()).push(sql.to_str().unwrap().to_string());
+    }
+    0
+}
+
+#[test]
+fn test_a_row_is_found_through_the_key() {
+    for schema in KEYS_WITH_A_COLLATION {
+        let conn = open(schema, Some("'note'"));
+        conn.execute_batch(
+            "INSERT INTO t (k, j, note) VALUES ('a', 1, 'lower'), ('A', 1, 'upper')",
+        )
+        .unwrap();
+        let mut log: Vec<String> = Vec::new();
+        let trace = |mask, log: *mut Vec<String>| unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(conn.handle(), mask, Some(record_sql), log.cast())
+        };
+        trace(TRACE_STMT, &mut log);
+        conn.execute_batch(
+            "UPDATE t SET note = 'x' WHERE note = 'lower'; DELETE FROM t WHERE note = 'x'",
+        )
+        .unwrap();
+        trace(0, &mut log);
+        let inner: Vec<&String> = log
+            .iter()
+            .filter(|sql| {
+                sql.contains("_zstd_t") && !sql.starts_with("SELECT") && !sql.starts_with("PRAGMA")
+            })
+            .collect();
+        assert_eq!(inner.len(), 2, "{log:?}");
+        for sql in inner {
+            let explained = format!("EXPLAIN QUERY PLAN {}", sql.replace('?', "'a'"));
+            let plan: String = conn.query_row(&explained, [], |r| r.get(3)).unwrap();
+            assert!(plan.starts_with("SEARCH"), "{sql}: {plan}");
+        }
+    }
+}
+
+/// Known effect (README.md): rows from before are compressed when a statement sets the column, not when it sets
+/// another one.
+#[test]
+fn test_old_rows_are_compressed_when_the_column_is_set() {
+    for (columns, _) in KEYED {
+        let conn = open(
+            &format!("CREATE TABLE t ({columns}; INSERT INTO t VALUES (1, 'a'), (2, '{LONG}');"),
+            Some("'note'"),
+        );
+        let stored = "SELECT typeof(note) FROM _zstd_t";
+        let types = |statement: &str| run(&conn, statement, stored).rows.concat();
+        let both = |name: &str| [Value::Text(name.into()), Value::Text(name.into())];
+        assert_eq!(
+            types("UPDATE t SET id = id + 10"),
+            both("text"),
+            "{columns}"
+        );
+        assert_eq!(types("UPDATE t SET note = note"), both("blob"), "{columns}");
+        assert_eq!(
+            run(&conn, "SELECT 1", "SELECT note FROM t ORDER BY id")
+                .rows
+                .concat(),
+            [Value::Text("a".into()), Value::Text(LONG.into())]
+        );
+    }
+}

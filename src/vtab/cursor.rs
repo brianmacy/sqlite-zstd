@@ -13,7 +13,7 @@ use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::zstd_vtab::ZstdVTab;
 use crate::compression::{decompress_with_marker, is_compressed};
-use crate::sql_name::{quoted, quoted_column};
+use crate::sql_name::quoted_column;
 
 /// True when `column = value` with a bound value finds every row the original condition matches.
 ///
@@ -175,16 +175,12 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             .unzip();
 
         let sql = if where_clauses.is_empty() {
-            format!(
-                "SELECT {} FROM {}",
-                col_list,
-                quoted(&self.vtab.underlying_table)
-            )
+            format!("SELECT {} FROM {}", col_list, self.vtab.underlying)
         } else {
             format!(
                 "SELECT {} FROM {} WHERE {}",
                 col_list,
-                quoted(&self.vtab.underlying_table),
+                self.vtab.underlying,
                 where_clauses.join(" AND ")
             )
         };
@@ -249,7 +245,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             rusqlite::Error::ModuleError(format!("column {col} is not in the definition"))
         })?;
         // An UPDATE that does not set this column: `update` is told so, and leaves it out
-        if ctx.no_change() {
+        if self.vtab.knows_no_change && ctx.no_change() {
             return Ok(());
         }
         let value = self.stored_value(col)?;
@@ -258,11 +254,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             ValueRef::Blob(blob)
                 if !blob.is_empty() && self.vtab.compressed_columns.contains(name) =>
             {
-                // SAFETY: the connection that owns this table; -1 only reads the limit
-                let max_len = unsafe {
-                    ffi::sqlite3_limit(self.vtab.db_handle, ffi::SQLITE_LIMIT_LENGTH, -1)
-                };
-                match decompress_with_marker(blob, max_len as usize) {
+                match decompress_with_marker(blob, self.vtab.max_value_len()) {
                     Ok(text) => ToSqlOutput::Owned(Value::Text(text)),
                     Err(e) if is_compressed(blob) => return Err(e.into()),
                     // Not written by this extension: raw text from before, or a plain blob

@@ -53,12 +53,14 @@ CREATE TABLE documents (
     metadata TEXT
 );
 
--- Enable compression for ALL TEXT columns in the table
+-- Enable compression for all TEXT columns in the table that are not part of a key
 SELECT zstd_enable('documents');
 
 -- Or enable for specific columns only
 SELECT zstd_enable('documents', 'content', 'metadata');
 ```
+
+A column that is part of a `PRIMARY KEY` or a unique index is not compressed, because the index would no longer find every duplicate. `zstd_enable('documents')` skips such columns and names them in its result; naming one in the call is an error. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md#keys-indexes-and-constraints-on-compressed-columns).
 
 ### Use the Table Normally
 
@@ -72,6 +74,14 @@ SELECT * FROM documents;  -- content and metadata are automatically decompressed
 UPDATE documents SET content = 'Updated content' WHERE id = 1;
 ```
 
+### Rows From Before
+
+`zstd_enable` does not compress the rows that a table already has. A row's column is compressed when an `UPDATE` sets it. An `UPDATE` that only sets other columns leaves it as it was, so old rows do not become compressed over time (with SQLite older than 3.37 they do). To compress them all, set the column to itself:
+
+```sql
+UPDATE documents SET content = content;
+```
+
 ### Disable Compression
 
 ```sql
@@ -81,6 +91,8 @@ SELECT zstd_disable('documents');
 -- Disable for a specific column only
 SELECT zstd_disable('documents', 'content');
 ```
+
+`zstd_disable` returns an error if the table is not the one `zstd_enable` made. This happens when the compressed table was dropped and another took its name; see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#dropping-a-compressed-table). Both functions work on the main database only.
 
 ### Query Optimization
 
@@ -213,6 +225,7 @@ When you call `zstd_enable()`, the extension:
 2. Renames the original table (e.g., `documents` → `_zstd_documents`)
 3. Creates a virtual table with the original table name
 4. Stores configuration in `_zstd_config` table
+5. Points views and triggers that use the table at the virtual table; a trigger on the table itself moves to `_zstd_documents` and sees the stored values (see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#views-and-triggers))
 
 The virtual table:
 - Intercepts all INSERT/UPDATE operations to compress TEXT columns

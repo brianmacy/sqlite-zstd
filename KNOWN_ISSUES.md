@@ -172,6 +172,20 @@ A table whose columns use all three names of the rowid (`rowid`, `_rowid_` and `
 
 `zstd_enable` fails on a table that has a column without a type, and leaves the table as it was.
 
+## Keys, Indexes and Constraints on Compressed Columns
+
+Indexes and constraints of a table keep working on what is stored. For a compressed column that is the compressed value, and rows from before `zstd_enable` keep their plain text until they are written again. `zstd_enable` therefore refuses, or skips if you name no columns, every column of a `PRIMARY KEY` or a unique index. It does not look inside expressions, so do not compress a column that is used in:
+
+- a unique index on an expression, such as `lower(title)`, or the `WHERE` of a partial index
+- a `CHECK` constraint, such as `CHECK (length(title) < 100)`
+- a generated column
+
+Earlier versions compressed key columns, so a table from then can hold the same key twice. `SELECT zstd_disable('documents', 'title')` makes the column plain again. It fails if there are duplicates; find and remove those first:
+
+```sql
+SELECT title, count(*) FROM documents GROUP BY title HAVING count(*) > 1;
+```
+
 ## BLOBs in a Compressed Column
 
 A compressed column is meant for text. Text is stored as a BLOB: the byte `00` and the text, or the byte `01` and the compressed text. A BLOB that you write is stored as it is, so:

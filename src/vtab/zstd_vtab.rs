@@ -20,7 +20,7 @@ use super::row_keys::RowKeys;
 use crate::compression::{
     DEFAULT_COMPRESSION_LEVEL, DecompressError, check_blob, compress_with_marker,
 };
-use crate::sql_index::{index_terms, primary_key_index};
+use crate::sql_index::primary_key_terms;
 use crate::sql_name::{quoted, quoted_table};
 
 /// Configuration for virtual table creation (reserved for future use)
@@ -75,9 +75,8 @@ fn row_key(
         let mut names = all_columns.iter().map(|(column, _)| column);
         names.position(|column| column.eq_ignore_ascii_case(name))
     };
-    let index = primary_key_index(conn, database, table)?;
-    let terms: Option<Vec<KeyTerm>> = match index {
-        Some(index) => index_terms(conn, database, &index)?
+    let terms: Option<Vec<KeyTerm>> = match primary_key_terms(conn, database, table)? {
+        Some(terms) => terms
             .into_iter()
             .map(|term| {
                 Some(KeyTerm {

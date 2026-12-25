@@ -288,14 +288,22 @@ const KEYED: [&str; 3] = [
 ];
 
 fn keyed(schema: &str) -> Connection {
-    tables(
-        &format!(
-            "{schema} CREATE INDEX {{t}}_k ON {{t}} (k); CREATE INDEX {{t}}_j ON {{t}} (j);
-             INSERT INTO {{t}} VALUES (1, 'r1', 10, 1, 'a'), (1, 'r2', 20, 2, 'b'), (2, 'r1', 30, 2, 'c'),
-                                      (3, 'r1', 10, 2, 'd');"
-        ),
-        "'note'",
+    let setup = format!(
+        "{schema} CREATE INDEX {{t}}_k ON {{t}} (k); CREATE INDEX {{t}}_j ON {{t}} (j);
+         INSERT INTO {{t}} VALUES (1, 'r1', 10, 1, 'a'), (1, 'r2', 20, 2, 'b'), (2, 'r1', 30, 2, 'c'),
+                                  (3, 'r1', 10, 2, 'd');"
+    );
+    if !schema.contains("KEY (note)") {
+        return tables(&setup, "'note'");
+    }
+    // zstd_enable refuses a key column, but a database from an earlier version may have one compressed
+    let conn = tables(&setup, "'b'");
+    conn.execute_batch(
+        "DROP TABLE packed;
+         CREATE VIRTUAL TABLE packed USING zstd(_zstd_packed, note, a:INTEGER|b:TEXT|k:INTEGER|j:INTEGER|note:TEXT:PK);",
     )
+    .unwrap();
+    conn
 }
 
 #[test]

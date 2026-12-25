@@ -61,6 +61,7 @@ use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Params, Result};
+use sql_index::unique_columns;
 use sql_name::{quoted, quoted_column, quoted_table};
 use sql_text::is_compressed_table;
 
@@ -235,43 +236,50 @@ fn create_vtab_sql(
 // Enable/Disable Functions
 // =============================================================================
 
-/// Checks that columns named for compression exist and are TEXT/CLOB.
+/// Checks that columns named for compression exist, are TEXT/CLOB and are not part of a key.
 fn check_columns(
     table: &str,
     all_columns: &[(String, String, bool)],
+    keys: &[String],
     named: &[String],
 ) -> std::result::Result<(), String> {
     for col in named {
-        match all_columns.iter().find(|(name, _, _)| name == col) {
-            Some((_, col_type, _)) if is_text_type(col_type) => {}
-            Some((_, col_type, _)) => {
-                return Err(format!(
-                    "column '{}' is type '{}', not TEXT/CLOB",
-                    col, col_type
-                ));
-            }
-            None => {
-                return Err(format!("column '{}' not found in table '{}'", col, table));
-            }
+        let Some((_, col_type, _)) = all_columns.iter().find(|(name, _, _)| name == col) else {
+            return Err(format!("column '{}' not found in table '{}'", col, table));
+        };
+        if !is_text_type(col_type) {
+            return Err(format!(
+                "column '{}' is type '{}', not TEXT/CLOB",
+                col, col_type
+            ));
+        }
+        if keys.contains(col) {
+            return Err(format!(
+                "column '{col}' is part of a primary key or unique index, which would no longer find every duplicate"
+            ));
         }
     }
     Ok(())
 }
 
-/// All TEXT/CLOB columns of a table.
+/// The TEXT/CLOB columns of a table: those to compress, and those to leave because they are part of a key.
 fn text_columns(
     table: &str,
     all_columns: &[(String, String, bool)],
-) -> std::result::Result<Vec<String>, String> {
-    let columns: Vec<String> = all_columns
+    keys: &[String],
+) -> std::result::Result<(Vec<String>, Vec<String>), String> {
+    let (skipped, compressed): (Vec<String>, Vec<String>) = all_columns
         .iter()
         .filter(|(_, col_type, _)| is_text_type(col_type))
         .map(|(name, _, _)| name.clone())
-        .collect();
-    if columns.is_empty() {
-        return Err(format!("table '{}' has no TEXT/CLOB columns", table));
+        .partition(|name| keys.contains(name));
+    match (compressed.is_empty(), skipped.is_empty()) {
+        (true, true) => Err(format!("table '{}' has no TEXT/CLOB columns", table)),
+        (true, false) => Err(format!(
+            "table '{table}' has no TEXT/CLOB columns outside its primary key and unique indexes"
+        )),
+        _ => Ok((compressed, skipped)),
     }
-    Ok(columns)
 }
 
 /// Enable compression for a table using virtual tables.
@@ -326,12 +334,14 @@ fn zstd_enable_impl(
     let all_columns_with_pk = get_all_columns_with_pk(conn, table)?;
 
     // Determine which columns to compress
-    let compress_columns = match columns {
+    let keys = unique_columns(conn, DATABASE, table)
+        .map_err(|e| format!("failed to read the indexes: {e}"))?;
+    let (compress_columns, skipped_columns) = match columns {
         Some(cols) => {
-            check_columns(table, &all_columns_with_pk, &cols)?;
-            cols
+            check_columns(table, &all_columns_with_pk, &keys, &cols)?;
+            (cols, Vec::new())
         }
-        None => text_columns(table, &all_columns_with_pk)?,
+        None => text_columns(table, &all_columns_with_pk, &keys)?,
     };
 
     // Create config table
@@ -372,8 +382,16 @@ fn zstd_enable_impl(
             .map_err(|e| format!("failed to store config: {}", e))?;
         }
 
+        let skipped = if skipped_columns.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; not compressed, as part of a primary key or unique index: {}",
+                skipped_columns.join(", ")
+            )
+        };
         Ok(format!(
-            "Enabled compression on {} column(s): {}",
+            "Enabled compression on {} column(s): {}{skipped}",
             compress_columns.len(),
             compress_columns.join(", ")
         ))

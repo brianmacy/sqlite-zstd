@@ -53,12 +53,14 @@ CREATE TABLE documents (
     metadata TEXT
 );
 
--- Enable compression for ALL TEXT columns in the table
+-- Enable compression for all TEXT columns in the table that are not part of a key
 SELECT zstd_enable('documents');
 
 -- Or enable for specific columns only
 SELECT zstd_enable('documents', 'content', 'metadata');
 ```
+
+A column that is part of a `PRIMARY KEY` or a unique index is not compressed, because the index would no longer find every duplicate. `zstd_enable('documents')` skips such columns and names them in its result; naming one in the call is an error. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md#keys-indexes-and-constraints-on-compressed-columns).
 
 ### Use the Table Normally
 

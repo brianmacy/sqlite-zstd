@@ -13,7 +13,7 @@ use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::zstd_vtab::ZstdVTab;
 use crate::compression::{decompress_with_marker, is_compressed};
-use crate::sql_name::{quoted, quoted_column};
+use crate::sql_name::quoted_column;
 
 /// True when `column = value` with a bound value finds every row the original condition matches.
 ///
@@ -175,16 +175,12 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             .unzip();
 
         let sql = if where_clauses.is_empty() {
-            format!(
-                "SELECT {} FROM {}",
-                col_list,
-                quoted(&self.vtab.underlying_table)
-            )
+            format!("SELECT {} FROM {}", col_list, self.vtab.underlying)
         } else {
             format!(
                 "SELECT {} FROM {} WHERE {}",
                 col_list,
-                quoted(&self.vtab.underlying_table),
+                self.vtab.underlying,
                 where_clauses.join(" AND ")
             )
         };

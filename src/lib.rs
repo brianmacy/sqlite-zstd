@@ -50,6 +50,7 @@
 
 mod compression;
 mod sql_name;
+mod sql_text;
 mod vtab;
 
 use compression::{
@@ -58,8 +59,9 @@ use compression::{
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
-use rusqlite::{Connection, Result};
-use sql_name::{quoted, quoted_column};
+use rusqlite::{Connection, OptionalExtension, Params, Result};
+use sql_name::{quoted, quoted_column, quoted_table};
+use sql_text::is_compressed_table;
 
 #[cfg(feature = "loadable_extension")]
 use rusqlite::ffi;
@@ -68,8 +70,12 @@ use std::ffi::c_int;
 #[cfg(feature = "loadable_extension")]
 use std::os::raw::c_char;
 
+/// Database whose tables the functions here manage. Its name is in every statement: a temporary or attached database may
+/// have tables of the same name.
+const DATABASE: &str = "main";
+
 /// Metadata table name for storing compression configuration
-const CONFIG_TABLE: &str = "_zstd_config";
+const CONFIG_TABLE: &str = "main._zstd_config";
 
 /// Prefix for renamed tables
 const TABLE_PREFIX: &str = "_zstd_";
@@ -118,32 +124,24 @@ fn ensure_config_table(conn: &Connection) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Get all TEXT columns from a table's schema.
-fn get_text_columns(conn: &Connection, table: &str) -> std::result::Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info('{}')", table))
-        .map_err(|e| format!("failed to get table info: {}", e))?;
+/// Whether a query returns any row.
+fn exists(
+    conn: &Connection,
+    query: &str,
+    params: impl Params,
+) -> std::result::Result<bool, String> {
+    conn.prepare(query)
+        .and_then(|mut stmt| stmt.exists(params))
+        .map_err(|e| format!("failed to read the schema: {e}"))
+}
 
-    let columns: Vec<String> = stmt
-        .query_map([], |row| {
-            let name: String = row.get(1)?;
-            let col_type: String = row.get(2)?;
-            Ok((name, col_type))
-        })
-        .map_err(|e| format!("failed to query table info: {}", e))?
-        .filter_map(|r| r.ok())
-        .filter(|(_, col_type)| {
-            let upper = col_type.to_uppercase();
-            upper == "TEXT" || upper == "CLOB" || upper.starts_with("CLOB(")
-        })
-        .map(|(name, _)| name)
-        .collect();
-
-    if columns.is_empty() {
-        return Err(format!("table '{}' has no TEXT/CLOB columns", table));
-    }
-
-    Ok(columns)
+/// The columns that the configuration lists for a table.
+fn configured_columns(conn: &Connection, table: &str) -> std::result::Result<Vec<String>, String> {
+    conn.prepare(&format!(
+        "SELECT column_name FROM {CONFIG_TABLE} WHERE table_name = ? ORDER BY column_name"
+    ))
+    .and_then(|mut stmt| stmt.query_map([table], |row| row.get(0))?.collect())
+    .map_err(|e| format!("failed to read the configuration: {e}"))
 }
 
 /// Get all columns from a table's schema with their types and pk status.
@@ -152,26 +150,27 @@ fn get_all_columns_with_pk(
     conn: &Connection,
     table: &str,
 ) -> std::result::Result<Vec<(String, String, bool)>, String> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info('{}')", table))
-        .map_err(|e| format!("failed to get table info: {}", e))?;
-
-    let columns: Vec<(String, String, bool)> = stmt
-        .query_map([], |row| {
-            let name: String = row.get(1)?;
-            let col_type: String = row.get(2)?;
-            let pk: i32 = row.get(5)?;
-            Ok((name, col_type, pk != 0))
+    let columns: Vec<(String, String, bool)> = conn
+        .prepare(&format!("PRAGMA {DATABASE}.table_info({})", quoted(table)))
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                Ok((row.get(1)?, row.get(2)?, row.get::<_, i32>(5)? != 0))
+            })?
+            .collect()
         })
-        .map_err(|e| format!("failed to query table info: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
+        .map_err(|e| format!("failed to get table info: {}", e))?;
 
     if columns.is_empty() {
         return Err(format!("table '{}' not found or has no columns", table));
     }
 
     Ok(columns)
+}
+
+/// Whether a column of this type can be compressed: TEXT, CLOB or CLOB(n).
+fn is_text_type(col_type: &str) -> bool {
+    let upper = col_type.to_uppercase();
+    upper == "TEXT" || upper == "CLOB" || upper.starts_with("CLOB(")
 }
 
 /// Whether a name or type comes back unchanged after SQLite splits the virtual table's arguments at commas (except
@@ -225,7 +224,7 @@ fn create_vtab_sql(
         .collect();
     Ok(format!(
         "CREATE VIRTUAL TABLE {} USING zstd({raw_table}, {}, {})",
-        quoted(table),
+        quoted_table(DATABASE, table),
         compressed.join("|"),
         schema.join("|")
     ))
@@ -234,6 +233,45 @@ fn create_vtab_sql(
 // =============================================================================
 // Enable/Disable Functions
 // =============================================================================
+
+/// Checks that columns named for compression exist and are TEXT/CLOB.
+fn check_columns(
+    table: &str,
+    all_columns: &[(String, String, bool)],
+    named: &[String],
+) -> std::result::Result<(), String> {
+    for col in named {
+        match all_columns.iter().find(|(name, _, _)| name == col) {
+            Some((_, col_type, _)) if is_text_type(col_type) => {}
+            Some((_, col_type, _)) => {
+                return Err(format!(
+                    "column '{}' is type '{}', not TEXT/CLOB",
+                    col, col_type
+                ));
+            }
+            None => {
+                return Err(format!("column '{}' not found in table '{}'", col, table));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// All TEXT/CLOB columns of a table.
+fn text_columns(
+    table: &str,
+    all_columns: &[(String, String, bool)],
+) -> std::result::Result<Vec<String>, String> {
+    let columns: Vec<String> = all_columns
+        .iter()
+        .filter(|(_, col_type, _)| is_text_type(col_type))
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    if columns.is_empty() {
+        return Err(format!("table '{}' has no TEXT/CLOB columns", table));
+    }
+    Ok(columns)
+}
 
 /// Enable compression for a table using virtual tables.
 fn zstd_enable_impl(
@@ -249,41 +287,22 @@ fn zstd_enable_impl(
     let raw_table = format!("{}{}", TABLE_PREFIX, table);
 
     // Check if it's already a zstd virtual table
-    let is_vtab: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE name=? AND sql LIKE 'CREATE VIRTUAL TABLE%'",
-            [table],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-
-    if is_vtab {
+    let named = format!("SELECT 1 FROM {DATABASE}.sqlite_master WHERE name = ?");
+    if exists(
+        conn,
+        &format!("{named} AND sql LIKE 'CREATE VIRTUAL TABLE%'"),
+        [table],
+    )? {
         return Err(format!("table '{}' is already a zstd virtual table", table));
     }
 
     // Check if it's a view (views can't be compressed)
-    let is_view: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE name=? AND type='view'",
-            [table],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-
-    if is_view {
+    if exists(conn, &format!("{named} AND type = 'view'"), [table])? {
         return Err(format!("'{}' is a view, not a table", table));
     }
 
     // Check that a table with this name exists
-    let table_exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE name=? AND type='table'",
-            [table],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-
-    if !table_exists {
+    if !exists(conn, &format!("{named} AND type = 'table'"), [table])? {
         return Err(format!("table '{}' does not exist", table));
     }
 
@@ -304,39 +323,14 @@ fn zstd_enable_impl(
 
     // Get all columns with types and PRIMARY KEY information
     let all_columns_with_pk = get_all_columns_with_pk(conn, table)?;
-    let all_columns: Vec<(String, String)> = all_columns_with_pk
-        .iter()
-        .map(|(name, typ, _)| (name.clone(), typ.clone()))
-        .collect();
-
-    // Helper to check if type is TEXT-like (TEXT, CLOB, CLOB(n))
-    let is_text_type = |col_type: &str| -> bool {
-        let upper = col_type.to_uppercase();
-        upper == "TEXT" || upper == "CLOB" || upper.starts_with("CLOB(")
-    };
 
     // Determine which columns to compress
-    let compress_columns: Vec<String> = match columns {
+    let compress_columns = match columns {
         Some(cols) => {
-            // Validate specified columns exist and are TEXT/CLOB
-            for col in &cols {
-                let found = all_columns.iter().find(|(name, _)| name == col);
-                match found {
-                    Some((_, col_type)) if is_text_type(col_type) => {}
-                    Some((_, col_type)) => {
-                        return Err(format!(
-                            "column '{}' is type '{}', not TEXT/CLOB",
-                            col, col_type
-                        ));
-                    }
-                    None => {
-                        return Err(format!("column '{}' not found in table '{}'", col, table));
-                    }
-                }
-            }
+            check_columns(table, &all_columns_with_pk, &cols)?;
             cols
         }
-        None => get_text_columns(conn, table)?,
+        None => text_columns(table, &all_columns_with_pk)?,
     };
 
     // Create config table
@@ -353,7 +347,7 @@ fn zstd_enable_impl(
         conn.execute(
             &format!(
                 "ALTER TABLE {} RENAME TO {}",
-                quoted(table),
+                quoted_table(DATABASE, table),
                 quoted(&raw_table)
             ),
             [],
@@ -397,6 +391,30 @@ fn zstd_enable_impl(
     }
 }
 
+/// Checks that `table` is the compressed table over `raw_table`, or that nothing has its name. `zstd_disable` drops it,
+/// and a table that has taken the name since holds the only copy of its rows.
+fn check_is_compressed(
+    conn: &Connection,
+    table: &str,
+    raw_table: &str,
+) -> std::result::Result<(), String> {
+    let sql: Option<Option<String>> = conn
+        .query_row(
+            &format!("SELECT sql FROM {DATABASE}.sqlite_master WHERE name = ? COLLATE NOCASE"),
+            [table],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to read the schema: {e}"))?;
+    match sql {
+        None => Ok(()),
+        Some(Some(sql)) if is_compressed_table(&sql, raw_table) => Ok(()),
+        Some(_) => Err(format!(
+            "'{table}' is not the compressed table over '{raw_table}'; rename it first to get the compressed rows back"
+        )),
+    }
+}
+
 /// Disable compression for a table or specific column.
 fn zstd_disable_impl(
     conn: &Connection,
@@ -411,97 +429,34 @@ fn zstd_disable_impl(
     let raw_table = format!("{}{}", TABLE_PREFIX, table);
 
     // Check if compression is enabled
-    let config_exists: bool = conn
-        .query_row(
-            &format!(
-                "SELECT 1 FROM {} WHERE table_name = ? LIMIT 1",
-                CONFIG_TABLE
-            ),
-            [table],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-
-    if !config_exists {
+    let has_config = exists(
+        conn,
+        &format!("SELECT 1 FROM {DATABASE}.sqlite_master WHERE name = '_zstd_config'"),
+        [],
+    )?;
+    let columns = if has_config {
+        configured_columns(conn, table)?
+    } else {
+        Vec::new()
+    };
+    if columns.is_empty() {
         return Err(format!("compression not enabled on table '{}'", table));
     }
+    check_is_compressed(conn, table, &raw_table)?;
 
     conn.execute("BEGIN TRANSACTION", [])
         .map_err(|e| format!("failed to begin transaction: {}", e))?;
 
-    let result = (|| -> std::result::Result<String, String> {
-        match column {
-            Some(col) => {
-                // Disable single column
-                // Get remaining compressed columns
-                let mut stmt = conn
-                    .prepare(&format!(
-                        "SELECT column_name FROM {} WHERE table_name = ?",
-                        CONFIG_TABLE
-                    ))
-                    .map_err(|e| format!("failed to query config: {}", e))?;
-
-                let columns: Vec<String> = stmt
-                    .query_map([table], |row| row.get(0))
-                    .map_err(|e| format!("failed to get columns: {}", e))?
-                    .filter_map(|r| r.ok())
-                    .collect();
-
-                if !columns.contains(&col.to_string()) {
-                    return Err(format!("column '{}' is not compressed", col));
-                }
-
-                if columns.len() == 1 {
-                    // Last column, disable entire table
-                    drop(stmt);
-                    return zstd_disable_table(conn, table, &raw_table);
-                }
-
-                // Remove column from config
-                conn.execute(
-                    &format!(
-                        "DELETE FROM {} WHERE table_name = ? AND column_name = ?",
-                        CONFIG_TABLE
-                    ),
-                    rusqlite::params![table, col],
-                )
-                .map_err(|e| format!("failed to remove config: {}", e))?;
-
-                // Decompress the column in the underlying table
-                conn.execute(
-                    &format!(
-                        "UPDATE {} SET {name} = zstd_decompress_marked({name})",
-                        quoted(&raw_table),
-                        name = quoted(col)
-                    ),
-                    [],
-                )
-                .map_err(|e| format!("failed to decompress column: {}", e))?;
-
-                // Drop and recreate virtual table with updated column list
-                let remaining_columns: Vec<String> =
-                    columns.into_iter().filter(|c| c != col).collect();
-
-                // Get all columns from underlying table with PK info
-                let all_columns_with_pk = get_all_columns_with_pk(conn, &raw_table)?;
-
-                // Drop existing virtual table
-                conn.execute(&format!("DROP TABLE {}", quoted(table)), [])
-                    .map_err(|e| format!("failed to drop virtual table: {}", e))?;
-
-                let create_vtab =
-                    create_vtab_sql(table, &raw_table, &remaining_columns, &all_columns_with_pk)?;
-                conn.execute(&create_vtab, [])
-                    .map_err(|e| format!("failed to recreate virtual table: {}", e))?;
-
-                Ok(format!("Disabled compression on column '{}'", col))
-            }
-            None => {
-                // Disable entire table
-                zstd_disable_table(conn, table, &raw_table)
-            }
+    let result = match column {
+        Some(col) if !columns.iter().any(|c| c == col) => {
+            Err(format!("column '{}' is not compressed", col))
         }
-    })();
+        Some(col) if columns.len() > 1 => {
+            zstd_disable_column(conn, table, &raw_table, &columns, col)
+        }
+        // The last column, or no column named
+        _ => zstd_disable_table(conn, table, &raw_table, &columns),
+    };
 
     match result {
         Ok(msg) => {
@@ -516,50 +471,82 @@ fn zstd_disable_impl(
     }
 }
 
+/// Decompress a column in the underlying table.
+fn decompress_column(
+    conn: &Connection,
+    raw_table: &str,
+    column: &str,
+) -> std::result::Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE {} SET {name} = zstd_decompress_marked({name})",
+            quoted_table(DATABASE, raw_table),
+            name = quoted(column)
+        ),
+        [],
+    )
+    .map_err(|e| format!("failed to decompress column '{}': {}", column, e))?;
+    Ok(())
+}
+
+/// Disable compression on one of several compressed columns.
+fn zstd_disable_column(
+    conn: &Connection,
+    table: &str,
+    raw_table: &str,
+    columns: &[String],
+    column: &str,
+) -> std::result::Result<String, String> {
+    // Remove column from config
+    conn.execute(
+        &format!(
+            "DELETE FROM {} WHERE table_name = ? AND column_name = ?",
+            CONFIG_TABLE
+        ),
+        rusqlite::params![table, column],
+    )
+    .map_err(|e| format!("failed to remove config: {}", e))?;
+
+    decompress_column(conn, raw_table, column)?;
+
+    // Drop and recreate virtual table with updated column list
+    let remaining_columns: Vec<String> = columns.iter().filter(|c| *c != column).cloned().collect();
+    let all_columns_with_pk = get_all_columns_with_pk(conn, raw_table)?;
+
+    conn.execute(&format!("DROP TABLE {}", quoted_table(DATABASE, table)), [])
+        .map_err(|e| format!("failed to drop virtual table: {}", e))?;
+
+    let create_vtab = create_vtab_sql(table, raw_table, &remaining_columns, &all_columns_with_pk)?;
+    conn.execute(&create_vtab, [])
+        .map_err(|e| format!("failed to recreate virtual table: {}", e))?;
+
+    Ok(format!("Disabled compression on column '{}'", column))
+}
+
 /// Disable compression on entire table - helper function (virtual table version).
 fn zstd_disable_table(
     conn: &Connection,
     table: &str,
     raw_table: &str,
+    columns: &[String],
 ) -> std::result::Result<String, String> {
-    // Get compressed columns
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT column_name FROM {} WHERE table_name = ?",
-            CONFIG_TABLE
-        ))
-        .map_err(|e| format!("failed to query config: {}", e))?;
-
-    let columns: Vec<String> = stmt
-        .query_map([table], |row| row.get(0))
-        .map_err(|e| format!("failed to get columns: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    drop(stmt);
-
     // Decompress all compressed columns in underlying table
-    for col in &columns {
-        conn.execute(
-            &format!(
-                "UPDATE {} SET {name} = zstd_decompress_marked({name})",
-                quoted(raw_table),
-                name = quoted(col)
-            ),
-            [],
-        )
-        .map_err(|e| format!("failed to decompress column '{}': {}", col, e))?;
+    for col in columns {
+        decompress_column(conn, raw_table, col)?;
     }
 
     // Drop virtual table
-    conn.execute(&format!("DROP TABLE IF EXISTS {}", quoted(table)), [])
-        .map_err(|e| format!("failed to drop virtual table: {}", e))?;
+    conn.execute(
+        &format!("DROP TABLE IF EXISTS {}", quoted_table(DATABASE, table)),
+        [],
+    )
+    .map_err(|e| format!("failed to drop virtual table: {}", e))?;
 
     // Rename underlying table back to original name
     conn.execute(
         &format!(
             "ALTER TABLE {} RENAME TO {}",
-            quoted(raw_table),
+            quoted_table(DATABASE, raw_table),
             quoted(table)
         ),
         [],
@@ -583,21 +570,7 @@ fn zstd_disable_table(
 /// List compressed columns in a table.
 fn zstd_columns_impl(conn: &Connection, table: &str) -> std::result::Result<String, String> {
     ensure_config_table(conn)?;
-
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT column_name FROM {} WHERE table_name = ? ORDER BY column_name",
-            CONFIG_TABLE
-        ))
-        .map_err(|e| format!("failed to query config: {}", e))?;
-
-    let columns: Vec<String> = stmt
-        .query_map([table], |row| row.get(0))
-        .map_err(|e| format!("failed to get columns: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    Ok(columns.join(", "))
+    Ok(configured_columns(conn, table)?.join(", "))
 }
 
 /// Get compression statistics for a table.
@@ -606,22 +579,7 @@ fn zstd_stats_impl(conn: &Connection, table: &str) -> std::result::Result<String
 
     // Check if compression is enabled
     ensure_config_table(conn)?;
-
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT column_name FROM {} WHERE table_name = ?",
-            CONFIG_TABLE
-        ))
-        .map_err(|e| format!("failed to query config: {}", e))?;
-
-    let columns: Vec<String> = stmt
-        .query_map([table], |row| row.get(0))
-        .map_err(|e| format!("failed to get columns: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
-
-    drop(stmt);
-
+    let columns = configured_columns(conn, table)?;
     if columns.is_empty() {
         return Err(format!("compression not enabled on table '{}'", table));
     }
@@ -634,7 +592,7 @@ fn zstd_stats_impl(conn: &Connection, table: &str) -> std::result::Result<String
                 &format!(
                     "SELECT COALESCE(SUM(LENGTH({})), 0) FROM {}",
                     quoted_column(&raw_table, col),
-                    quoted(&raw_table)
+                    quoted_table(DATABASE, &raw_table)
                 ),
                 [],
                 |row| row.get(0),
@@ -647,7 +605,7 @@ fn zstd_stats_impl(conn: &Connection, table: &str) -> std::result::Result<String
                 &format!(
                     "SELECT COALESCE(SUM(LENGTH(zstd_decompress_marked({}))), 0) FROM {}",
                     quoted_column(&raw_table, col),
-                    quoted(&raw_table)
+                    quoted_table(DATABASE, &raw_table)
                 ),
                 [],
                 |row| row.get(0),

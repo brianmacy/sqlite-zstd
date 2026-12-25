@@ -176,6 +176,38 @@ A table whose columns use all three names of the rowid (`rowid`, `_rowid_` and `
 
 Reading a compressed value that is damaged, or that decompresses to more than the connection's `SQLITE_LIMIT_LENGTH`, returns an error. SQLite's default limit is 1,000,000,000 bytes, and decompressing a value of that size takes about twice as much memory. An application that opens files from others can set a lower one with `sqlite3_limit`. `zstd_disable` fails while a table holds such a value; update or delete that row first.
 
+## Attached and Temporary Databases
+
+`zstd_enable`, `zstd_disable`, `zstd_columns` and `zstd_stats` work on the main database only. A compressed table in an attached database can be read and written; it uses the `_zstd_<table>` of its own database. To enable or disable compression there, open that file as the main database.
+
+A compressed table made by hand with `CREATE VIRTUAL TABLE ... USING zstd(...)` must be in the same database as the table that stores its rows.
+
+## Dropping a Compressed Table
+
+`DROP TABLE docs` on a compressed table removes only the name. The rows stay in `_zstd_docs`, and `_zstd_config` still lists the columns. To drop a table for good, call `zstd_disable` first.
+
+If it is already dropped, `zstd_disable` brings the table back with its rows:
+
+```sql
+SELECT zstd_disable('docs');
+```
+
+If another table has been created as `docs` since, `zstd_disable('docs')` and `zstd_enable('docs')` return an error. Move the new table out of the way first:
+
+```sql
+ALTER TABLE docs RENAME TO docs_new;
+SELECT zstd_disable('docs');
+```
+
+To delete the old rows instead:
+
+```sql
+DROP TABLE _zstd_docs;
+DELETE FROM _zstd_config WHERE table_name = 'docs';
+```
+
+A script that replaces a table (creates a new one, copies the rows, drops the old one and renames) has the same effect. Run `zstd_disable` before it and `zstd_enable` after it.
+
 ## Custom Collations
 
 A column with an application-defined collation needs that collation registered before the connection first uses the table. If it is registered later, comparisons on that column use `BINARY` until the connection is reopened.

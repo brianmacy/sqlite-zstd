@@ -82,6 +82,8 @@ SELECT zstd_disable('documents');
 SELECT zstd_disable('documents', 'content');
 ```
 
+`zstd_disable` returns an error if the table is not the one `zstd_enable` made. This happens when the compressed table was dropped and another took its name; see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#dropping-a-compressed-table). Both functions work on the main database only.
+
 ### Query Optimization
 
 Equality conditions on uncompressed columns are passed to the underlying table, so they use its indexes:

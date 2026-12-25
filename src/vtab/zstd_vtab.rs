@@ -18,7 +18,7 @@ use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::row_keys::RowKeys;
 use crate::compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker};
-use crate::sql_name::quoted;
+use crate::sql_name::{quoted, quoted_table};
 
 /// Configuration for virtual table creation (reserved for future use)
 #[derive(Debug)]
@@ -35,6 +35,8 @@ pub struct ZstdVTab {
     base: sqlite3_vtab,
     pub(crate) db_handle: *mut ffi::sqlite3,
     pub underlying_table: String,
+    /// The underlying table as statements name it: quoted, with the database this table is in
+    pub(crate) underlying: String,
     pub compressed_columns: Vec<String>,
     pub all_columns: Vec<(String, String)>, // (name, type)
     pub pk_columns: Vec<String>,            // Primary key column names
@@ -83,16 +85,16 @@ fn column_collation(
     }
 }
 
-/// Whether SQLite can prepare a query for these columns of the underlying table.
+/// Whether SQLite can prepare a query for these columns of the underlying table (a quoted name).
 fn can_select(conn: &Connection, columns: &str, table: &str) -> bool {
-    conn.prepare(&format!("SELECT {columns} FROM {} LIMIT 0", quoted(table)))
+    conn.prepare(&format!("SELECT {columns} FROM {table} LIMIT 0"))
         .is_ok()
 }
 
 /// A name for the rowid that is not also a column of the table: SQLite would then use the column, which may repeat.
 fn rowid_name(conn: &Connection, table: &str) -> Option<&'static str> {
     let query = conn
-        .prepare(&format!("SELECT * FROM {} LIMIT 0", quoted(table)))
+        .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
         .ok()?;
     let columns = query.column_names();
     ["rowid", "_rowid_", "oid"]
@@ -228,10 +230,15 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             )));
         }
 
+        let database = std::str::from_utf8(args[1])
+            .map_err(|e| rusqlite::Error::ModuleError(format!("Invalid UTF-8: {}", e)))?;
+
         // Parse underlying table name
         let underlying_table = std::str::from_utf8(args[3])
             .map_err(|e| rusqlite::Error::ModuleError(format!("Invalid UTF-8: {}", e)))?
             .to_string();
+
+        let underlying = quoted_table(database, &underlying_table);
 
         // Parse compressed column names (pipe-separated: col1|col2|...)
         let compressed_cols_str = std::str::from_utf8(args[4])
@@ -277,12 +284,10 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
 
         // Reading the underlying table connects it first, if it is a compressed table too
         let _nested = Nested::enter()?;
-        let rowid_name = rowid_name(&conn, &underlying_table);
+        let rowid_name = rowid_name(&conn, &underlying);
         // SQLite crashes when asked about the columns of a table that is still being created (one defined over itself)
-        let is_readable = can_select(&conn, "*", &underlying_table);
+        let is_readable = can_select(&conn, "*", &underlying);
 
-        let database = std::str::from_utf8(args[1])
-            .map_err(|e| rusqlite::Error::ModuleError(format!("Invalid UTF-8: {}", e)))?;
         let collations: Vec<String> = all_columns
             .iter()
             .map(|(name, _)| {
@@ -318,6 +323,7 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             base: sqlite3_vtab::default(),
             db_handle,
             underlying_table,
+            underlying,
             compressed_columns,
             all_columns,
             pk_columns,
@@ -395,7 +401,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         let sql = format!(
             "INSERT {} INTO {} ({}) VALUES ({})",
             mode.inner_clause(),
-            quoted(&self.underlying_table),
+            self.underlying,
             columns.join(", "),
             vec!["?"; columns.len()].join(", ")
         );
@@ -405,11 +411,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     fn delete(&mut self, arg: ValueRef<'_>) -> Result<()> {
         let _nested = Nested::enter()?;
         let (condition, key) = self.row_condition(arg.as_i64()?)?;
-        let sql = format!(
-            "DELETE FROM {} WHERE {}",
-            quoted(&self.underlying_table),
-            condition
-        );
+        let sql = format!("DELETE FROM {} WHERE {}", self.underlying, condition);
         let conn = unsafe { Connection::from_handle(self.db_handle)? };
         conn.execute(&sql, rusqlite::params_from_iter(key))?;
         Ok(())
@@ -443,7 +445,7 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         let sql = format!(
             "UPDATE {} {} SET {} WHERE {}",
             mode.inner_clause(),
-            quoted(&self.underlying_table),
+            self.underlying,
             set_clauses.join(", "),
             condition
         );

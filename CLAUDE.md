@@ -55,6 +55,7 @@ This is a SQLite loadable extension that provides transparent compression/decomp
 ### Key Components
 
 - **src/lib.rs**: Extension entry point, SQL function registration, zstd_enable/disable implementation
+- **src/sql_name.rs**, **src/sql_text.rs**: Quoted names for statements, and reading names out of the statements in `sqlite_master`
 - **src/compression.rs**: Marker byte compression protocol (smart compression with MARKER_RAW/MARKER_COMPRESSED)
 - **src/vtab/**: Virtual table implementation
   - **zstd_vtab.rs**: ZstdVTab struct implementing VTab, CreateVTab, and UpdateVTab traits

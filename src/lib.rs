@@ -52,8 +52,11 @@ mod compression;
 mod sql_name;
 mod vtab;
 
-use compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker, decompress_with_marker};
-use rusqlite::functions::FunctionFlags;
+use compression::{
+    DEFAULT_COMPRESSION_LEVEL, compress_with_marker, decompress, decompress_with_marker,
+};
+use rusqlite::functions::{Context, FunctionFlags};
+use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, Result};
 use sql_name::{quoted, quoted_column};
@@ -86,13 +89,11 @@ fn zstd_compress_impl(text: &str, level: i32) -> std::result::Result<Vec<u8>, St
     zstd::encode_all(text.as_bytes(), level).map_err(|e| format!("zstd compression failed: {}", e))
 }
 
-/// Decompress zstd-compressed blob back to text (raw, no marker byte).
-/// SQL: zstd_decompress(blob)
-fn zstd_decompress_impl(data: &[u8]) -> std::result::Result<String, String> {
-    let decompressed =
-        zstd::decode_all(data).map_err(|e| format!("zstd decompression failed: {}", e))?;
-    String::from_utf8(decompressed)
-        .map_err(|e| format!("decompressed data is not valid UTF-8: {}", e))
+/// Longest value, in bytes, that the connection running this function accepts.
+fn max_value_len(ctx: &Context) -> Result<usize> {
+    // SAFETY: only used here, on the thread that is running the function
+    let conn = unsafe { ctx.get_connection()? };
+    Ok(conn.limit(Limit::SQLITE_LIMIT_LENGTH)? as usize)
 }
 
 // =============================================================================
@@ -770,9 +771,9 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
                 }
             };
 
-            match zstd_decompress_impl(data) {
+            match decompress(data, max_value_len(ctx)?) {
                 Ok(text) => Ok(ToSqlOutput::Owned(Value::Text(text))),
-                Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
+                Err(e) => Err(e.into()),
             }
         },
     )?;
@@ -825,9 +826,9 @@ pub fn register_functions(conn: &Connection) -> Result<()> {
                 }
             };
 
-            match decompress_with_marker(data) {
+            match decompress_with_marker(data, max_value_len(ctx)?) {
                 Ok(text) => Ok(ToSqlOutput::Owned(Value::Text(text))),
-                Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
+                Err(e) => Err(e.into()),
             }
         },
     )?;

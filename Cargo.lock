@@ -323,7 +323,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 [[package]]
 name = "libsqlite3-sys"
 version = "0.36.0"
-source = "git+https://github.com/brianmacy/rusqlite?branch=custom-vtab-features#a48c00482989ce6452b702672de70012e93d279c"
+source = "git+https://github.com/brianmacy/rusqlite?branch=custom-vtab-features#b5916dd810e1a6c058dd8e5fc4959df6ea911bfd"
 dependencies = [
  "pkg-config",
  "prettyplease",
@@ -505,7 +505,7 @@ dependencies = [
 [[package]]
 name = "rusqlite"
 version = "0.38.0"
-source = "git+https://github.com/brianmacy/rusqlite?branch=custom-vtab-features#a48c00482989ce6452b702672de70012e93d279c"
+source = "git+https://github.com/brianmacy/rusqlite?branch=custom-vtab-features#b5916dd810e1a6c058dd8e5fc4959df6ea911bfd"
 dependencies = [
  "bitflags",
  "fallible-iterator",

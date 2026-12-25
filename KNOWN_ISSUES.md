@@ -172,6 +172,10 @@ A table whose columns use all three names of the rowid (`rowid`, `_rowid_` and `
 
 `zstd_enable` fails on a table that has a column without a type, and leaves the table as it was.
 
+## Damaged and Oversized Values
+
+Reading a compressed value that is damaged, or that decompresses to more than the connection's `SQLITE_LIMIT_LENGTH`, returns an error. SQLite's default limit is 1,000,000,000 bytes, and decompressing a value of that size takes about twice as much memory. An application that opens files from others can set a lower one with `sqlite3_limit`. `zstd_disable` fails while a table holds such a value; update or delete that row first.
+
 ## Custom Collations
 
 A column with an application-defined collation needs that collation registered before the connection first uses the table. If it is registered later, comparisons on that column use `BINARY` until the connection is reopened.

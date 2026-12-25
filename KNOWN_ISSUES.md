@@ -238,6 +238,18 @@ INSERT OR IGNORE INTO records VALUES (1, 'KEY1', 'value');
 INSERT OR IGNORE INTO records VALUES (1, 'KEY1', 'duplicate'); -- Silently ignored
 ```
 
+### Keys and Tools That Read the Schema
+
+The underlying table `_zstd_records` holds the primary key and its index. The compressed table itself only declares a key that is a single `INTEGER PRIMARY KEY` column. For every other key (composite, `TEXT`, `BIGINT`), `PRAGMA table_info('records')` shows no primary key and `PRAGMA index_list('records')` shows no index. Tools that need them can read `_zstd_records`.
+
+### Foreign Keys to a Compressed Table
+
+A foreign key must refer to the underlying table. `zstd_enable` changes the ones that exist. In a table created later, write the underlying name, or every write to it fails with `foreign key mismatch` while `PRAGMA foreign_keys` is on:
+
+```sql
+CREATE TABLE notes (doc_id INTEGER REFERENCES _zstd_documents (id));
+```
+
 ## Summary
 
 - ✅ **All legacy ON CONFLICT modes supported** (INSERT OR IGNORE, INSERT OR REPLACE, etc.)

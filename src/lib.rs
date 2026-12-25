@@ -49,6 +49,7 @@
 //! - Space savings: 60-99% depending on data type
 
 mod compression;
+mod sql_index;
 mod sql_name;
 mod sql_text;
 mod vtab;

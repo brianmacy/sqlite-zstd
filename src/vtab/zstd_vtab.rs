@@ -18,6 +18,7 @@ use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::row_keys::RowKeys;
 use crate::compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker};
+use crate::sql_index::{index_terms, primary_key_index};
 use crate::sql_name::{quoted, quoted_table};
 
 /// Configuration for virtual table creation (reserved for future use)
@@ -39,7 +40,8 @@ pub struct ZstdVTab {
     pub(crate) underlying: String,
     pub compressed_columns: Vec<String>,
     pub all_columns: Vec<(String, String)>, // (name, type)
-    pub pk_columns: Vec<String>,            // Primary key column names
+    /// The primary key, which names a row of a table without a `rowid_name`. Empty if there is none.
+    row_key: Vec<KeyTerm>,
     /// A name that reaches the rowid of the underlying table. None if it has no rowid, or if its columns use every
     /// name; rows are then named by primary key.
     pub rowid_name: Option<&'static str>,
@@ -48,6 +50,52 @@ pub struct ZstdVTab {
     /// Row ids of a table without a `rowid_name`
     row_keys: Mutex<RowKeys>,
     open_cursors: AtomicUsize,
+}
+
+/// One term of the primary key.
+struct KeyTerm {
+    /// Position in `all_columns`
+    column: usize,
+    /// The collation of the key, which may differ from the column's. None if the key has no index of its own.
+    collation: Option<String>,
+}
+
+/// The primary key of the underlying table as its index has it, or as the definition of this table has it if there is
+/// no such index. A column can be in the index twice, with different collations.
+fn row_key(
+    conn: &Connection,
+    database: &str,
+    table: &str,
+    all_columns: &[(String, String)],
+    pk_columns: &[String],
+) -> Result<Vec<KeyTerm>> {
+    let position = |name: &str| {
+        let mut names = all_columns.iter().map(|(column, _)| column);
+        names.position(|column| column.eq_ignore_ascii_case(name))
+    };
+    let index = primary_key_index(conn, database, table)?;
+    let terms: Option<Vec<KeyTerm>> = match index {
+        Some(index) => index_terms(conn, database, &index)?
+            .into_iter()
+            .map(|term| {
+                Some(KeyTerm {
+                    column: position(&term.column?)?,
+                    collation: Some(term.collation),
+                })
+            })
+            .collect(),
+        None => pk_columns
+            .iter()
+            .map(|name| {
+                Some(KeyTerm {
+                    column: position(name)?,
+                    collation: None,
+                })
+            })
+            .collect(),
+    };
+    // Part of a key could name several rows, so it is not used if this table's definition lacks one of its columns
+    Ok(terms.unwrap_or_default())
 }
 
 /// The collation declared for a column of the underlying table; BINARY if it cannot be read.
@@ -114,11 +162,9 @@ impl ZstdVTab {
         })
     }
 
-    /// Positions of the primary key columns, in the order of `pk_columns`.
+    /// Position of the column of each primary key term.
     pub(crate) fn pk_indexes(&self) -> impl Iterator<Item = usize> {
-        self.pk_columns
-            .iter()
-            .filter_map(|pk| self.all_columns.iter().position(|(name, _)| name == pk))
+        self.row_key.iter().map(|term| term.column)
     }
 
     fn row_keys(&self) -> Result<MutexGuard<'_, RowKeys>> {
@@ -155,11 +201,18 @@ impl ZstdVTab {
             .key_of(row_id)
             .ok_or_else(|| rusqlite::Error::ModuleError(format!("unknown row id {row_id}")))?
             .to_vec();
-        let columns: Vec<String> = self
-            .pk_indexes()
-            .map(|i| format!("{} = ?", quoted(&self.all_columns[i].0)))
+        let terms: Vec<String> = self
+            .row_key
+            .iter()
+            .map(|term| {
+                let column = quoted(&self.all_columns[term.column].0);
+                match &term.collation {
+                    Some(collation) => format!("{column} = ? COLLATE {}", quoted(collation)),
+                    None => format!("{column} = ?"),
+                }
+            })
             .collect();
-        Ok((columns.join(" AND "), key))
+        Ok((terms.join(" AND "), key))
     }
 
     /// The quoted names and stored values of the columns that an INSERT or UPDATE sets. The first two arguments are
@@ -288,6 +341,18 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
         // SQLite crashes when asked about the columns of a table that is still being created (one defined over itself)
         let is_readable = can_select(&conn, "*", &underlying);
 
+        let row_key = if is_readable && rowid_name.is_none() {
+            row_key(
+                &conn,
+                database,
+                &underlying_table,
+                &all_columns,
+                &pk_columns,
+            )?
+        } else {
+            Vec::new()
+        };
+
         let collations: Vec<String> = all_columns
             .iter()
             .map(|(name, _)| {
@@ -315,8 +380,6 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             })
             .collect();
 
-        // Build schema DDL with PRIMARY KEY constraints
-        // For WITHOUT ROWID underlying tables, we declare the virtual table as WITHOUT ROWID too
         let schema = build_schema_ddl(&all_columns, &declared, &pk_columns);
 
         let vtab = ZstdVTab {
@@ -326,7 +389,7 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             underlying,
             compressed_columns,
             all_columns,
-            pk_columns,
+            row_key,
             rowid_name,
             collations,
             row_keys: Mutex::default(),
@@ -454,50 +517,34 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     }
 }
 
-/// Build schema DDL for the virtual table with PRIMARY KEY constraints
+/// Build schema DDL for the virtual table.
 ///
-/// Note: The schema DDL should NOT include WITHOUT ROWID - that's controlled
-/// by the CREATE VIRTUAL TABLE statement itself. The virtual table can still
-/// handle WITHOUT ROWID underlying tables without declaring itself as WITHOUT ROWID.
+/// Only an `INTEGER PRIMARY KEY` is declared. For any other key SQLite adds an index to the virtual table, although no
+/// such index exists: `PRAGMA integrity_check` then reports damage, and SQLite takes the key for unique in the column's
+/// collation. The underlying table still enforces its key.
+///
+/// WITHOUT ROWID is not declared either; the virtual table gives the rows of such a table ids of its own.
 fn build_schema_ddl(
     columns: &[(String, String)],
     collations: &[String],
     pk_columns: &[String],
 ) -> String {
-    // Build column definitions
     let col_defs: Vec<String> = columns
         .iter()
         .zip(collations)
         .map(|((name, col_type), collation)| {
-            let (name_sql, collation) = (quoted(name), quoted(collation));
-            // Only add PRIMARY KEY inline for single-column primary keys
-            if pk_columns.len() == 1 && pk_columns.contains(name) {
-                format!("{name_sql} {col_type} PRIMARY KEY COLLATE {collation}")
-            } else {
-                format!("{name_sql} {col_type} COLLATE {collation}")
-            }
+            let is_rowid_alias = pk_columns.len() == 1
+                && pk_columns.contains(name)
+                && col_type.eq_ignore_ascii_case("INTEGER");
+            let key = if is_rowid_alias { " PRIMARY KEY" } else { "" };
+            format!(
+                "{} {col_type}{key} COLLATE {}",
+                quoted(name),
+                quoted(collation)
+            )
         })
         .collect();
-
-    // Build the CREATE TABLE statement
-    // Note: WITHOUT ROWID is NOT included here - it's only for the CREATE VIRTUAL TABLE
-    // statement itself. The virtual table handles WITHOUT ROWID underlying tables
-    // by detecting them and adjusting its queries accordingly.
-    if pk_columns.len() > 1 {
-        // Composite primary key - add PRIMARY KEY constraint at table level
-        let pk_list = pk_columns
-            .iter()
-            .map(|name| quoted(name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "CREATE TABLE x({}, PRIMARY KEY ({}))",
-            col_defs.join(", "),
-            pk_list
-        )
-    } else {
-        format!("CREATE TABLE x({})", col_defs.join(", "))
-    }
+    format!("CREATE TABLE x({})", col_defs.join(", "))
 }
 
 /// Register the zstd virtual table module with SQLite.

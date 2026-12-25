@@ -64,7 +64,7 @@ const NO_CHANGE_VERSION: i32 = 3_037_000;
 struct KeyTerm {
     /// Position in `all_columns`
     column: usize,
-    /// The collation of the key, which may differ from the column's. None if the key has no index of its own.
+    /// The collation of the key, if it differs from the column's
     collation: Option<String>,
 }
 
@@ -75,6 +75,7 @@ fn row_key(
     database: &str,
     table: &str,
     all_columns: &[(String, String)],
+    collations: &[String],
     pk_columns: &[String],
 ) -> Result<Vec<KeyTerm>> {
     let position = |name: &str| {
@@ -85,9 +86,11 @@ fn row_key(
         Some(terms) => terms
             .into_iter()
             .map(|term| {
+                let column = position(&term.column?)?;
+                let differs = !term.collation.eq_ignore_ascii_case(&collations[column]);
                 Some(KeyTerm {
-                    column: position(&term.column?)?,
-                    collation: Some(term.collation),
+                    column,
+                    collation: differs.then_some(term.collation),
                 })
             })
             .collect(),
@@ -375,18 +378,6 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
         // SQLite crashes when asked about the columns of a table that is still being created (one defined over itself)
         let is_readable = can_select(&conn, "*", &underlying);
 
-        let row_key = if is_readable && rowid_name.is_none() {
-            row_key(
-                &conn,
-                database,
-                &underlying_table,
-                &all_columns,
-                &pk_columns,
-            )?
-        } else {
-            Vec::new()
-        };
-
         let collations: Vec<String> = all_columns
             .iter()
             .map(|(name, _)| {
@@ -397,6 +388,19 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
                 }
             })
             .collect();
+
+        let row_key = if is_readable && rowid_name.is_none() {
+            row_key(
+                &conn,
+                database,
+                &underlying_table,
+                &all_columns,
+                &collations,
+                &pk_columns,
+            )?
+        } else {
+            Vec::new()
+        };
 
         // Declaring a collation this connection lacks would make the whole table unusable. `collations` keeps the
         // real name, so conditions on such a column are not passed down.

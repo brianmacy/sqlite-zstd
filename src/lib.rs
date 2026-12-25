@@ -63,6 +63,7 @@ use dependents::{
     Dependent, check_usable, create_on, drop_all, restore_all_but_own, trigger_that_omits,
     trigger_that_uses, usable, views_and_triggers,
 };
+use rusqlite::config::DbConfig;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::limits::Limit;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
@@ -345,6 +346,32 @@ fn text_columns(
     }
 }
 
+/// Renames a table together with the foreign keys, views and triggers that name it. SQLite leaves those alone if
+/// `legacy_alter_table` is on, as it is by default in the SQLite of macOS.
+fn rename_table(conn: &Connection, from: &str, to: &str) -> Result<()> {
+    // An older SQLite does not know the setting
+    const LEGACY_ALTER_VERSION: i32 = 3_026_000;
+    let setting = DbConfig::SQLITE_DBCONFIG_LEGACY_ALTER_TABLE;
+    let is_legacy =
+        rusqlite::version_number() >= LEGACY_ALTER_VERSION && conn.db_config(setting)?;
+    if is_legacy {
+        conn.set_db_config(setting, false)?;
+    }
+    let renamed = conn.execute(
+        &format!(
+            "ALTER TABLE {} RENAME TO {}",
+            quoted_table(DATABASE, from),
+            quoted(to)
+        ),
+        [],
+    );
+    // Not a statement, so it also works after an interrupt
+    if is_legacy {
+        conn.set_db_config(setting, true)?;
+    }
+    renamed.map(|_| ())
+}
+
 /// Enable compression for a table using virtual tables.
 fn zstd_enable_impl(
     conn: &Connection,
@@ -410,15 +437,8 @@ fn zstd_enable_impl(
         // Note: vtab module is registered in register_functions(), called during initialization
 
         // Rename original table to underlying table
-        conn.execute(
-            &format!(
-                "ALTER TABLE {} RENAME TO {}",
-                quoted_table(DATABASE, table),
-                quoted(&raw_table)
-            ),
-            [],
-        )
-        .map_err(|e| format!("failed to rename table: {}", e))?;
+        rename_table(conn, table, &raw_table)
+            .map_err(|e| format!("failed to rename table: {e}"))?;
 
         let create_vtab =
             create_vtab_sql(table, &raw_table, &compress_columns, &all_columns_with_pk)?;
@@ -602,15 +622,7 @@ fn zstd_disable_table(
     .map_err(|e| format!("failed to drop virtual table: {}", e))?;
 
     // Rename underlying table back to original name
-    conn.execute(
-        &format!(
-            "ALTER TABLE {} RENAME TO {}",
-            quoted_table(DATABASE, raw_table),
-            quoted(table)
-        ),
-        [],
-    )
-    .map_err(|e| format!("failed to rename table: {}", e))?;
+    rename_table(conn, raw_table, table).map_err(|e| format!("failed to rename table: {e}"))?;
     create_on(conn, &dependents, raw_table, table)
         .map_err(|e| format!("failed to restore views and triggers: {e}"))?;
     check_usable(conn, &working)?;

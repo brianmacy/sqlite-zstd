@@ -159,3 +159,35 @@ fn a_failed_check_for_strict_is_an_error() {
         conn.execute_batch("INSERT INTO t VALUES (1, 'a')").unwrap();
     }
 }
+
+/// `legacy_alter_table` is on in the SQLite of macOS. Foreign keys, views and triggers still follow the table.
+#[test]
+fn enable_and_disable_do_not_depend_on_legacy_alter_table() {
+    for legacy in [0, 1] {
+        let conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA legacy_alter_table = {legacy};
+             CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO t VALUES (1, 'a');
+             CREATE TABLE child (id INTEGER REFERENCES t (id)); CREATE VIEW v AS SELECT note FROM t;"
+        ))
+        .unwrap();
+        for call in ["zstd_enable('t', 'note')", "zstd_disable('t')"] {
+            // With foreign keys on, SQLite would move them in any case
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            conn.query_row(&format!("SELECT {call}"), [], |_| Ok(()))
+                .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON; INSERT INTO child VALUES (1);")
+                .unwrap();
+            let orphan = conn.execute_batch("INSERT INTO child VALUES (2)");
+            let error = orphan.unwrap_err().to_string();
+            assert!(error.contains("FOREIGN KEY constraint failed"), "{error}");
+            let read = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, String>(0));
+            assert_eq!(read("SELECT note FROM v").unwrap(), "a", "{call}");
+            let setting: i64 = conn
+                .query_row("PRAGMA legacy_alter_table", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(setting, legacy);
+        }
+    }
+}

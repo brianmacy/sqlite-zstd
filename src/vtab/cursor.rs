@@ -254,11 +254,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             ValueRef::Blob(blob)
                 if !blob.is_empty() && self.vtab.compressed_columns.contains(name) =>
             {
-                // SAFETY: the connection that owns this table; -1 only reads the limit
-                let max_len = unsafe {
-                    ffi::sqlite3_limit(self.vtab.db_handle, ffi::SQLITE_LIMIT_LENGTH, -1)
-                };
-                match decompress_with_marker(blob, max_len as usize) {
+                match decompress_with_marker(blob, self.vtab.max_value_len()) {
                     Ok(text) => ToSqlOutput::Owned(Value::Text(text)),
                     Err(e) if is_compressed(blob) => return Err(e.into()),
                     // Not written by this extension: raw text from before, or a plain blob

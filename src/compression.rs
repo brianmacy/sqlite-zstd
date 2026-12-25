@@ -114,6 +114,14 @@ pub fn decompress_with_marker(
     }
 }
 
+/// Checks that a BLOB given by the user would not be read as a damaged or oversized compressed value.
+pub fn check_blob(blob: &[u8], max_len: usize) -> std::result::Result<(), DecompressError> {
+    if is_compressed(blob) {
+        decompress_with_marker(blob, max_len)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

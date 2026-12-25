@@ -17,7 +17,9 @@ use super::conflict::{ConflictMode, get_conflict_mode, outer_result};
 use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::row_keys::RowKeys;
-use crate::compression::{DEFAULT_COMPRESSION_LEVEL, compress_with_marker};
+use crate::compression::{
+    DEFAULT_COMPRESSION_LEVEL, DecompressError, check_blob, compress_with_marker,
+};
 use crate::sql_index::{index_terms, primary_key_index};
 use crate::sql_name::{quoted, quoted_table};
 
@@ -215,6 +217,36 @@ impl ZstdVTab {
         Ok((terms.join(" AND "), key))
     }
 
+    /// Longest value, in bytes, that the connection accepts.
+    pub(crate) fn max_value_len(&self) -> usize {
+        // SAFETY: the connection that owns this table; -1 only reads the limit
+        let limit = unsafe { ffi::sqlite3_limit(self.db_handle, ffi::SQLITE_LIMIT_LENGTH, -1) };
+        limit as usize
+    }
+
+    /// What a compressed column stores for a value.
+    fn compressed_value<'a>(&self, column: &str, value: ValueRef<'a>) -> Result<ToSqlOutput<'a>> {
+        match value {
+            ValueRef::Text(_) => Ok(match value.as_str() {
+                Ok(text) => compress_with_marker(text, DEFAULT_COMPRESSION_LEVEL)
+                    .map(|blob| ToSqlOutput::Owned(Value::Blob(blob)))
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
+                // Not UTF-8
+                Err(_) => ToSqlOutput::Borrowed(value),
+            }),
+            ValueRef::Blob(blob) => match check_blob(blob, self.max_value_len()) {
+                Ok(()) => Ok(ToSqlOutput::Borrowed(value)),
+                Err(DecompressError::Invalid(reason)) => {
+                    Err(rusqlite::Error::ModuleError(format!(
+                        "cannot store this BLOB in compressed column '{column}': it would be read as a damaged value ({reason})"
+                    )))
+                }
+                Err(too_big) => Err(too_big.into()),
+            },
+            _ => Ok(ToSqlOutput::Borrowed(value)),
+        }
+    }
+
     /// The quoted names and stored values of the columns that an INSERT or UPDATE sets. The first two arguments are
     /// row ids.
     fn columns_to_store<'a>(
@@ -231,13 +263,10 @@ impl ZstdVTab {
                 continue;
             }
             names.push(quoted(name));
-            values.push(match value.as_str() {
-                Ok(text) if self.compressed_columns.contains(name) => {
-                    let blob = compress_with_marker(text, DEFAULT_COMPRESSION_LEVEL)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                    ToSqlOutput::Owned(Value::Blob(blob))
-                }
-                _ => ToSqlOutput::Borrowed(value),
+            values.push(if self.compressed_columns.contains(name) {
+                self.compressed_value(name, value)?
+            } else {
+                ToSqlOutput::Borrowed(value)
             });
         }
         Ok((names, values))

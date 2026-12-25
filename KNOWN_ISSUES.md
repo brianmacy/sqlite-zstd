@@ -172,6 +172,25 @@ A table whose columns use all three names of the rowid (`rowid`, `_rowid_` and `
 
 `zstd_enable` fails on a table that has a column without a type, and leaves the table as it was.
 
+## BLOBs in a Compressed Column
+
+A compressed column is meant for text. Text is stored as a BLOB: the byte `00` and the text, or the byte `01` and the compressed text. A BLOB that you write is stored as it is, so:
+
+| BLOB | Result |
+|------|--------|
+| `01` followed by a damaged compressed (`zstd`) value, or one that is longer than the connection allows | `INSERT` and `UPDATE` return an error |
+| `00` followed by valid UTF-8, or `01` followed by an undamaged compressed text | Read back as that text, without the first byte. This is what the `_zstd_` tables hold, so values can be copied from there. |
+| Other valid UTF-8 | Read back as `TEXT` with the same bytes |
+| Anything else, such as an image | Read back unchanged |
+
+`zstd_enable` does not check the BLOBs that are already in a column. Reading one of the first kind is then an error. To find BLOBs before you compress a column:
+
+```sql
+SELECT count(*) FROM documents WHERE typeof(content) = 'blob';
+```
+
+`zstd_disable` returns an error while a column holds a BLOB of the first, third or fourth kind, and leaves the table compressed. Change those rows first, for example with `UPDATE documents SET content = CAST(content AS TEXT)`. BLOBs of the second kind become that text for good. Leave a column that holds BLOBs uncompressed.
+
 ## Damaged and Oversized Values
 
 Reading a compressed value that is damaged, or that decompresses to more than the connection's `SQLITE_LIMIT_LENGTH`, returns an error. SQLite's default limit is 1,000,000,000 bytes, and decompressing a value of that size takes about twice as much memory. An application that opens files from others can set a lower one with `sqlite3_limit`. `zstd_disable` fails while a table holds such a value; update or delete that row first.

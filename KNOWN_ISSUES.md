@@ -215,6 +215,12 @@ Reading a compressed value that is damaged, or that decompresses to more than th
 
 A compressed table made by hand with `CREATE VIRTUAL TABLE ... USING zstd(...)` must be in the same database as the table that stores its rows.
 
+## Interrupted Calls
+
+`zstd_enable` and `zstd_disable` use a transaction of their own, so they return an error inside another one. If they fail, for example because another connection is reading and `COMMIT` times out, they roll back and leave the table as it was.
+
+With SQLite older than 3.35, a call stopped by `sqlite3_interrupt` can leave the transaction open. Run `ROLLBACK` after such an error, or everything the connection writes later stays uncommitted.
+
 ## Views and Triggers
 
 Views, and triggers on other tables, keep using the compressed table and see its text. `zstd_enable` and `zstd_disable` create some of them again for this.

@@ -53,6 +53,7 @@ mod dependents;
 mod sql_index;
 mod sql_name;
 mod sql_text;
+mod transaction;
 mod vtab;
 
 use compression::{
@@ -66,6 +67,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Result};
 use sql_index::unique_columns;
 use sql_name::{quoted, quoted_column, quoted_table};
 use sql_text::is_compressed_table;
+use transaction::in_transaction;
 
 #[cfg(feature = "loadable_extension")]
 use rusqlite::ffi;
@@ -358,11 +360,7 @@ fn zstd_enable_impl(
     // Create config table
     ensure_config_table(conn)?;
 
-    // Begin transaction
-    conn.execute("BEGIN TRANSACTION", [])
-        .map_err(|e| format!("failed to begin transaction: {}", e))?;
-
-    let result = (|| -> std::result::Result<String, String> {
+    in_transaction(conn, || {
         // Note: vtab module is registered in register_functions(), called during initialization
 
         // Rename original table to underlying table
@@ -408,19 +406,7 @@ fn zstd_enable_impl(
             compress_columns.len(),
             compress_columns.join(", ")
         ))
-    })();
-
-    match result {
-        Ok(msg) => {
-            conn.execute("COMMIT", [])
-                .map_err(|e| format!("failed to commit: {}", e))?;
-            Ok(msg)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", []);
-            Err(e)
-        }
-    }
+    })
 }
 
 /// Checks that `table` is the compressed table over `raw_table`, or that nothing has its name. `zstd_disable` drops it,
@@ -474,33 +460,20 @@ fn zstd_disable_impl(
     if columns.is_empty() {
         return Err(format!("compression not enabled on table '{}'", table));
     }
-    check_is_compressed(conn, table, &raw_table)?;
 
-    conn.execute("BEGIN TRANSACTION", [])
-        .map_err(|e| format!("failed to begin transaction: {}", e))?;
-
-    let result = match column {
-        Some(col) if !columns.iter().any(|c| c == col) => {
-            Err(format!("column '{}' is not compressed", col))
+    in_transaction(conn, || {
+        check_is_compressed(conn, table, &raw_table)?;
+        match column {
+            Some(col) if !columns.iter().any(|c| c == col) => {
+                Err(format!("column '{}' is not compressed", col))
+            }
+            Some(col) if columns.len() > 1 => {
+                zstd_disable_column(conn, table, &raw_table, &columns, col)
+            }
+            // The last column, or no column named
+            _ => zstd_disable_table(conn, table, &raw_table, &columns),
         }
-        Some(col) if columns.len() > 1 => {
-            zstd_disable_column(conn, table, &raw_table, &columns, col)
-        }
-        // The last column, or no column named
-        _ => zstd_disable_table(conn, table, &raw_table, &columns),
-    };
-
-    match result {
-        Ok(msg) => {
-            conn.execute("COMMIT", [])
-                .map_err(|e| format!("failed to commit: {}", e))?;
-            Ok(msg)
-        }
-        Err(e) => {
-            let _ = conn.execute("ROLLBACK", []);
-            Err(e)
-        }
-    }
+    })
 }
 
 /// Decompress a column in the underlying table.

@@ -13,7 +13,7 @@ use rusqlite::vtab::{
 };
 use rusqlite::{Connection, Result};
 
-use super::conflict::{ConflictMode, get_conflict_mode};
+use super::conflict::{ConflictMode, get_conflict_mode, outer_result};
 use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::row_keys::RowKeys;
@@ -38,10 +38,12 @@ pub struct ZstdVTab {
     pub compressed_columns: Vec<String>,
     pub all_columns: Vec<(String, String)>, // (name, type)
     pub pk_columns: Vec<String>,            // Primary key column names
-    pub is_without_rowid: bool,             // Whether underlying table is WITHOUT ROWID
+    /// A name that reaches the rowid of the underlying table. None if it has no rowid, or if its columns use every
+    /// name; rows are then named by primary key.
+    pub rowid_name: Option<&'static str>,
     /// Declared collation of each column, in the order of `all_columns`
     pub collations: Vec<String>,
-    /// Row ids of a WITHOUT ROWID table
+    /// Row ids of a table without a `rowid_name`
     row_keys: Mutex<RowKeys>,
     open_cursors: AtomicUsize,
 }
@@ -85,6 +87,18 @@ fn column_collation(
 fn can_select(conn: &Connection, columns: &str, table: &str) -> bool {
     conn.prepare(&format!("SELECT {columns} FROM {} LIMIT 0", quoted(table)))
         .is_ok()
+}
+
+/// A name for the rowid that is not also a column of the table: SQLite would then use the column, which may repeat.
+fn rowid_name(conn: &Connection, table: &str) -> Option<&'static str> {
+    let query = conn
+        .prepare(&format!("SELECT * FROM {} LIMIT 0", quoted(table)))
+        .ok()?;
+    let columns = query.column_names();
+    ["rowid", "_rowid_", "oid"]
+        .into_iter()
+        .find(|name| !columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+        .filter(|name| can_select(conn, name, table))
 }
 
 impl ZstdVTab {
@@ -131,8 +145,8 @@ impl ZstdVTab {
 
     /// The WHERE clause and values that name one row of the underlying table.
     fn row_condition(&self, row_id: i64) -> Result<(String, Vec<RawValue>)> {
-        if !self.is_without_rowid {
-            return Ok(("rowid = ?".to_string(), vec![RawValue::Integer(row_id)]));
+        if let Some(name) = self.rowid_name {
+            return Ok((format!("{name} = ?"), vec![RawValue::Integer(row_id)]));
         }
         let key = self
             .row_keys()?
@@ -146,20 +160,43 @@ impl ZstdVTab {
         Ok((columns.join(" AND "), key))
     }
 
-    /// The column values of an INSERT or UPDATE as they are stored. The first two arguments are row ids.
-    fn values_to_store<'a>(&self, args: &'a Values<'_>) -> Result<Vec<ToSqlOutput<'a>>> {
-        self.all_columns
-            .iter()
-            .zip(args.iter().skip(2))
-            .map(|((name, _), value)| match value.as_str() {
+    /// The quoted names and stored values of the columns that an INSERT or UPDATE sets. The first two arguments are
+    /// row ids.
+    fn columns_to_store<'a>(
+        &self,
+        args: &'a Values<'_>,
+        is_set: impl Fn(usize) -> bool,
+    ) -> Result<(Vec<String>, Vec<ToSqlOutput<'a>>)> {
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+        for ((name, _), (index, value)) in
+            self.all_columns.iter().zip(args.iter().enumerate().skip(2))
+        {
+            if !is_set(index) {
+                continue;
+            }
+            names.push(quoted(name));
+            values.push(match value.as_str() {
                 Ok(text) if self.compressed_columns.contains(name) => {
-                    compress_with_marker(text, DEFAULT_COMPRESSION_LEVEL)
-                        .map(|blob| ToSqlOutput::Owned(Value::Blob(blob)))
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+                    let blob = compress_with_marker(text, DEFAULT_COMPRESSION_LEVEL)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                    ToSqlOutput::Owned(Value::Blob(blob))
                 }
-                _ => Ok(ToSqlOutput::Borrowed(value)),
-            })
-            .collect()
+                _ => ToSqlOutput::Borrowed(value),
+            });
+        }
+        Ok((names, values))
+    }
+
+    /// Runs an INSERT or UPDATE of one row and returns the connection's last inserted rowid.
+    fn write(&self, sql: &str, values: Vec<ToSqlOutput<'_>>, mode: ConflictMode) -> Result<i64> {
+        // SAFETY: a borrowed handle; dropping this Connection does not close it
+        let conn = unsafe { Connection::from_handle(self.db_handle)? };
+        let written = conn.execute(sql, rusqlite::params_from_iter(values));
+        // SAFETY: the handle is live
+        let extended_code = unsafe { ffi::sqlite3_extended_errcode(self.db_handle) };
+        outer_result(written, extended_code, mode)?;
+        Ok(conn.last_insert_rowid())
     }
 }
 
@@ -172,8 +209,7 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
         _aux: Option<&Self::Aux>,
         args: &[&[u8]],
     ) -> Result<(String, Self)> {
-        // Enable constraint support for ON CONFLICT clauses
-        // This tells SQLite that our virtual table can handle UPSERT and ON CONFLICT
+        // SQLite then acts on the conflict mode of the statement when `insert` or `update` returns a constraint error
         db.config(rusqlite::vtab::VTabConfig::ConstraintSupport)?;
 
         // Parse arguments from CREATE VIRTUAL TABLE statement
@@ -241,7 +277,7 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
 
         // Reading the underlying table connects it first, if it is a compressed table too
         let _nested = Nested::enter()?;
-        let is_without_rowid = !can_select(&conn, "rowid", &underlying_table);
+        let rowid_name = rowid_name(&conn, &underlying_table);
         // SQLite crashes when asked about the columns of a table that is still being created (one defined over itself)
         let is_readable = can_select(&conn, "*", &underlying_table);
 
@@ -285,7 +321,7 @@ unsafe impl<'vtab> VTab<'vtab> for ZstdVTab {
             compressed_columns,
             all_columns,
             pk_columns,
-            is_without_rowid,
+            rowid_name,
             collations,
             row_keys: Mutex::default(),
             open_cursors: AtomicUsize::new(0),
@@ -344,79 +380,26 @@ impl<'vtab> CreateVTab<'vtab> for ZstdVTab {
 impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
     fn insert(&mut self, args: &Inserts<'_>) -> Result<i64> {
         let _nested = Nested::enter()?;
-        // args[0] = old rowid (NULL for INSERT)
-        // args[1] = new rowid (NULL = auto-assign, otherwise explicit)
-        // args[2..] = column values
+        // args[0] = NULL, args[1] = the rowid the statement gives or NULL, args[2..] = column values
+        let (mut columns, mut values) = self.columns_to_store(args, |_| true)?;
+        if let Some(rowid) = args.get::<Option<i64>>(1)? {
+            let name = self.rowid_name.ok_or_else(|| {
+                rusqlite::Error::ModuleError("the table has no rowid to set".to_string())
+            })?;
+            columns.push(name.to_string());
+            values.push(ToSqlOutput::Owned(Value::Integer(rowid)));
+        }
 
-        // Get ON CONFLICT mode
-        let conflict_mode = unsafe { get_conflict_mode(self.db_handle) };
-
-        let values = self.values_to_store(args)?;
-
-        // Build INSERT statement based on conflict mode
-        let col_names: Vec<_> = self
-            .all_columns
-            .iter()
-            .map(|(name, _)| quoted(name))
-            .collect();
-        let placeholders = vec!["?"; col_names.len()].join(", ");
-
-        // For REPLACE mode, use INSERT OR REPLACE
-        // For all other modes, use plain INSERT and handle errors
-        let sql = if conflict_mode == ConflictMode::Replace {
-            format!(
-                "INSERT OR REPLACE INTO {} ({}) VALUES ({})",
-                quoted(&self.underlying_table),
-                col_names.join(", "),
-                placeholders
-            )
-        } else {
-            format!(
-                "INSERT INTO {} ({}) VALUES ({})",
-                quoted(&self.underlying_table),
-                col_names.join(", "),
-                placeholders
-            )
-        };
-
-        // Execute INSERT and handle constraint violations based on conflict mode
-        // Use from_handle (owned=false) so dropping conn won't call sqlite3_close
-        let conn = unsafe { Connection::from_handle(self.db_handle)? };
-        let mut stmt = conn.prepare(&sql)?;
-
-        // Execute and handle constraint violations
-        let result = stmt.execute(rusqlite::params_from_iter(values));
-
-        let rowid = match result {
-            Ok(_) => {
-                drop(stmt);
-                if self.is_without_rowid {
-                    0
-                } else {
-                    conn.last_insert_rowid()
-                }
-            }
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if err.code == ffi::ErrorCode::ConstraintViolation =>
-            {
-                match conflict_mode {
-                    ConflictMode::Ignore => {
-                        return Ok(0);
-                    }
-                    ConflictMode::Fail | ConflictMode::Abort | ConflictMode::Rollback => {
-                        return Err(rusqlite::Error::SqliteFailure(err, None));
-                    }
-                    ConflictMode::Replace => {
-                        return Err(rusqlite::Error::SqliteFailure(err, None));
-                    }
-                }
-            }
-            Err(e) => {
-                return Err(e);
-            }
-        };
-
-        Ok(rowid)
+        // SAFETY: called from xUpdate with the handle of its connection
+        let mode = unsafe { get_conflict_mode(self.db_handle) };
+        let sql = format!(
+            "INSERT {} INTO {} ({}) VALUES ({})",
+            mode.inner_clause(),
+            quoted(&self.underlying_table),
+            columns.join(", "),
+            vec!["?"; columns.len()].join(", ")
+        );
+        self.write(&sql, values, mode)
     }
 
     fn delete(&mut self, arg: ValueRef<'_>) -> Result<()> {
@@ -439,29 +422,32 @@ impl<'vtab> UpdateVTab<'vtab> for ZstdVTab {
         let new_rowid = args.get::<i64>(1)?;
         let (condition, key) = self.row_condition(old_rowid)?;
 
-        let mut values = self.values_to_store(args)?;
-        let mut set_clauses: Vec<String> = self
-            .all_columns
-            .iter()
-            .map(|(name, _)| format!("{} = ?", quoted(name)))
-            .collect();
-        if !self.is_without_rowid && old_rowid != new_rowid {
-            set_clauses.push("rowid = ?".to_string());
+        // A column the statement does not set must keep the value it has by now: an earlier row of the statement, a
+        // trigger or a cascade may have changed it since it was read
+        let (mut columns, mut values) = self.columns_to_store(args, |i| !args.no_change(i))?;
+        if let Some(name) = self.rowid_name.filter(|_| old_rowid != new_rowid) {
+            columns.push(name.to_string());
             values.push(ToSqlOutput::Owned(Value::Integer(new_rowid)));
         }
+        if columns.is_empty() {
+            return Ok(()); // the rowid set to itself
+        }
+        let set_clauses: Vec<String> = columns.iter().map(|name| format!("{name} = ?")).collect();
         values.extend(
             key.iter()
                 .map(|value| ToSqlOutput::Borrowed(value.as_ref())),
         );
 
+        // SAFETY: called from xUpdate with the handle of its connection
+        let mode = unsafe { get_conflict_mode(self.db_handle) };
         let sql = format!(
-            "UPDATE {} SET {} WHERE {}",
+            "UPDATE {} {} SET {} WHERE {}",
+            mode.inner_clause(),
             quoted(&self.underlying_table),
             set_clauses.join(", "),
             condition
         );
-        let conn = unsafe { Connection::from_handle(self.db_handle)? };
-        conn.execute(&sql, rusqlite::params_from_iter(values))?;
+        self.write(&sql, values, mode)?;
         Ok(())
     }
 }

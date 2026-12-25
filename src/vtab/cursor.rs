@@ -73,8 +73,8 @@ impl<'vtab> ZstdCursor<'vtab> {
     /// The stored (still compressed) value of a table column in the current row, valid until the next step.
     fn stored_value(&self, column: usize) -> Result<ValueRef<'_>> {
         let stmt = self.statement()?;
-        // For regular tables the statement's column 0 is the rowid
-        let col = (column + usize::from(!self.vtab.is_without_rowid)) as c_int;
+        // The statement's column 0 is the rowid if the table has a name for it
+        let col = (column + usize::from(self.vtab.rowid_name.is_some())) as c_int;
         // SAFETY: `stmt` is a live statement on a row, and SQLite keeps text and blobs until it is stepped again.
         unsafe {
             let bytes = |ptr: *const u8| {
@@ -151,27 +151,11 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
         self.finalize();
 
         // Build SELECT query with optional WHERE clause
-        // For WITHOUT ROWID tables, don't include rowid in the select list
-        let col_list = if self.vtab.is_without_rowid {
-            // Just select the actual columns, no rowid
-            self.vtab
-                .all_columns
-                .iter()
-                .map(|(name, _)| quoted_column(&self.vtab.underlying_table, name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            // Include rowid as first column
-            std::iter::once("rowid".to_string())
-                .chain(
-                    self.vtab
-                        .all_columns
-                        .iter()
-                        .map(|(name, _)| quoted_column(&self.vtab.underlying_table, name)),
-                )
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let columns = self.vtab.all_columns.iter();
+        let col_list = (self.vtab.rowid_name.map(str::to_string).into_iter())
+            .chain(columns.map(|(name, _)| quoted_column(&self.vtab.underlying_table, name)))
+            .collect::<Vec<_>>()
+            .join(", ");
 
         // `idx_str` names the column of each value, in order (see `best_index`). A value left out here only
         // widens the scan: SQLite re-checks every condition.
@@ -264,6 +248,10 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
         let (name, _) = self.vtab.all_columns.get(col).ok_or_else(|| {
             rusqlite::Error::ModuleError(format!("column {col} is not in the definition"))
         })?;
+        // An UPDATE that does not set this column: `update` is told so, and leaves it out
+        if ctx.no_change() {
+            return Ok(());
+        }
         let value = self.stored_value(col)?;
 
         let result = match value {
@@ -285,7 +273,7 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
     }
 
     fn rowid(&self) -> Result<i64> {
-        if !self.vtab.is_without_rowid {
+        if self.vtab.rowid_name.is_some() {
             return Ok(unsafe { ffi::sqlite3_column_int64(self.statement()?, 0) });
         }
         let key = self
@@ -293,6 +281,12 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             .pk_indexes()
             .map(|i| Ok(RawValue::from(self.stored_value(i)?)))
             .collect::<Result<Vec<_>>>()?;
+        // Without a rowid to use, two such rows would look like one
+        if key.is_empty() || key.contains(&RawValue::Null) {
+            return Err(rusqlite::Error::ModuleError(
+                "columns use every name of the rowid, and the row has no primary key".to_string(),
+            ));
+        }
         self.vtab.row_id(key)
     }
 }

@@ -286,6 +286,21 @@ fn zstd_enable_impl(
         return Err(format!("table '{}' does not exist", table));
     }
 
+    // A STRICT table takes only text in a TEXT column, so every later write of text would fail. A SQLite too old to
+    // have this pragma has no STRICT tables either.
+    let is_strict: bool = conn
+        .query_row(
+            "SELECT strict FROM pragma_table_list WHERE schema = 'main' AND name = ?",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if is_strict {
+        return Err(format!(
+            "table '{table}' is STRICT, which cannot hold compressed text"
+        ));
+    }
+
     // Get all columns with types and PRIMARY KEY information
     let all_columns_with_pk = get_all_columns_with_pk(conn, table)?;
     let all_columns: Vec<(String, String)> = all_columns_with_pk

@@ -40,7 +40,7 @@ VALUES (1, 'value');
 
 -- ✅ Other conflict modes also supported
 INSERT OR ABORT ...    -- Default behavior
-INSERT OR FAIL ...     -- Continue after constraint violation
+INSERT OR FAIL ...     -- Stop with an error, keeping the rows already written
 INSERT OR ROLLBACK ...  -- Rollback entire transaction
 ```
 
@@ -147,6 +147,30 @@ SELECT * FROM documents WHERE code IN (SELECT CAST(number AS TEXT) FROM other);
 ```
 
 The cast compares as text, so `'05'` does not match `5`. The same applies to `(a, b) IN (SELECT ...)`. Subqueries of the same type, lists of constants, and joins are not affected.
+
+## Writes That Differ From a Plain Table
+
+SQLite does not pass everything about a statement on to a virtual table:
+
+| Statement | Compressed table |
+|-----------|------------------|
+| `INSERT` that leaves out a column with a `DEFAULT` | Stores NULL, or fails if the column is `NOT NULL`. Name every such column in the `INSERT`. |
+| `INSERT ... RETURNING id` with an automatic id | Returns NULL. Use `last_insert_rowid()`. |
+| `INSERT` or `UPDATE` that gives both `rowid` and the `INTEGER PRIMARY KEY` that is its alias | `rowid` wins. A plain table uses the last one listed. |
+| `OR FAIL`, `OR IGNORE`, `OR REPLACE` or `OR ROLLBACK` with a broken foreign key or a trigger's `RAISE` | Undoes the statement, with the general error code (1) instead of the constraint's. |
+| `OR ABORT` on a table with its own `ON CONFLICT` clause | The clause of the table applies. An `ON CONFLICT FAIL` there acts as `ABORT`. |
+| `RAISE(FAIL)` in a trigger, without an `OR` clause | Undoes the statement. A plain table keeps the rows before it. |
+| One statement that writes several rows that refer to each other through a foreign key | Each row is checked on its own, so the statement can fail. Make the key `DEFERRABLE INITIALLY DEFERRED`. |
+| `UPDATE ... RETURNING` and `DELETE ... RETURNING` | SQLite returns an error for every virtual table. |
+| `rowid` in an `INSERT` or `UPDATE` of a `WITHOUT ROWID` table | `INSERT` returns an error, as a plain table does. `UPDATE` ignores it. |
+
+`changes()` also counts a row that was skipped by an `ON CONFLICT IGNORE` in the table definition or a trigger's `RAISE(IGNORE)`, or that an earlier row of the same `UPDATE OR REPLACE` had replaced.
+
+A table whose columns use all three names of the rowid (`rowid`, `_rowid_` and `oid`) needs a primary key without NULLs. Without one, `UPDATE`, `DELETE` and some `OR` conditions return an error.
+
+`zstd_enable` refuses a `STRICT` table: SQLite does not accept the compressed value in its `TEXT` columns.
+
+`zstd_enable` fails on a table that has a column without a type, and leaves the table as it was.
 
 ## Custom Collations
 

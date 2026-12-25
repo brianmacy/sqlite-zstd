@@ -149,6 +149,19 @@ mod tests {
     }
 
     #[test]
+    fn test_decompress_text_that_is_not_utf8() {
+        let mut compressed = vec![MARKER_COMPRESSED];
+        compressed.extend(zstd::encode_all(&[0xFF_u8, 0xFE][..], 3).unwrap());
+        for data in [vec![MARKER_RAW, 0xFF], compressed] {
+            let error = decompress_with_marker(&data, 10).unwrap_err();
+            assert!(
+                matches!(&error, DecompressError::Invalid(m) if m.contains("UTF-8")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_decompress_unknown_marker() {
         let result = decompress_with_marker(&[0xFF, 0x00, 0x00], 10);
         assert!(result.is_err());

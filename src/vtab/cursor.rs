@@ -12,7 +12,7 @@ use std::os::raw::c_int;
 use super::nesting::Nested;
 use super::raw_value::RawValue;
 use super::zstd_vtab::ZstdVTab;
-use crate::compression::{decompress_with_marker, is_compressed};
+use crate::compression::{DecompressError, decompress_with_marker, is_compressed};
 use crate::sql_name::quoted_column;
 
 /// True when `column = value` with a bound value finds every row the original condition matches.
@@ -256,6 +256,12 @@ unsafe impl VTabCursor for ZstdCursor<'_> {
             {
                 match decompress_with_marker(blob, self.vtab.max_value_len()) {
                     Ok(text) => ToSqlOutput::Owned(Value::Text(text)),
+                    // Not SQLITE_TOOBIG: the value was stored, so the caller's own values are not the cause
+                    Err(DecompressError::TooBig) => {
+                        return Err(rusqlite::Error::ModuleError(format!(
+                            "the stored value of column '{name}' is damaged: it decompresses to more than SQLite's length limit"
+                        )));
+                    }
                     Err(e) if is_compressed(blob) => return Err(e.into()),
                     // Not written by this extension: raw text from before, or a plain blob
                     Err(_) if std::str::from_utf8(blob).is_ok() => {

@@ -95,11 +95,22 @@ fn a_table_stops_at_the_limit() {
         [[&[1u8][..], &damaged_after_limit()].concat()],
     )
     .unwrap();
-    let length =
-        |id: i64| conn.query_row("SELECT length(c) FROM t WHERE id = ?", [id], |r| r.get(0));
+    let length = |id: i64| {
+        conn.query_row("SELECT length(c) FROM t WHERE id = ?", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
     assert_eq!(length(1).unwrap(), i64::from(LIMIT));
-    assert!(is_too_big(length(2)));
-    assert!(is_too_big(length(3)));
+    for id in [2, 3] {
+        // SQLITE_TOOBIG would tell the caller that a value it passed is too long
+        let error = length(id).unwrap_err();
+        assert_eq!(error.sqlite_error_code(), Some(ErrorCode::Unknown));
+        let text = error.to_string();
+        assert!(
+            text.contains("stored value of column 'c' is damaged: it decompresses to more"),
+            "{text}"
+        );
+    }
 }
 
 #[test]

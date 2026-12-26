@@ -17,10 +17,10 @@ loadable_extension = ["rusqlite/loadable_extension"]
 [dependencies]
 zstd = "0.14"
 # Using same forked rusqlite as sqlite-vec-hnsw for consistent SQLite shared library handling
-rusqlite = { git = "https://github.com/brianmacy/rusqlite", branch = "custom-vtab-features", features = ["functions", "limits", "vtab"] }
+rusqlite = { git = "https://github.com/brianmacy/rusqlite", rev = "ae1c53ff6800a13a32f8e1063d0b33e961497b2b", features = ["functions", "limits", "vtab"] }
 
 [dev-dependencies]
-rusqlite = { git = "https://github.com/brianmacy/rusqlite", branch = "custom-vtab-features", features = ["collation", "limits"] }
+rusqlite = { git = "https://github.com/brianmacy/rusqlite", rev = "ae1c53ff6800a13a32f8e1063d0b33e961497b2b", features = ["collation", "limits"] }
 tempfile = "3"
 criterion = "0.8"
 

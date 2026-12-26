@@ -207,7 +207,7 @@ SELECT count(*) FROM documents WHERE typeof(content) = 'blob';
 
 ## Damaged and Oversized Values
 
-Reading a compressed value that is damaged, or that decompresses to more than the connection's `SQLITE_LIMIT_LENGTH`, returns an error. SQLite's default limit is 1,000,000,000 bytes, and decompressing a value of that size takes about twice as much memory. An application that opens files from others can set a lower one with `sqlite3_limit`. `zstd_disable` fails while a table holds such a value; update or delete that row first.
+Reading a compressed value that is damaged, or that decompresses to more than the connection's `SQLITE_LIMIT_LENGTH`, returns an error. From a table it is `SQLITE_ERROR` with a message that names the column, not `SQLITE_TOOBIG`, which is for a value that you write or pass to a function. SQLite's default limit is 1,000,000,000 bytes, and decompressing a value of that size takes about twice as much memory. An application that opens files from others can set a lower one with `sqlite3_limit`. `zstd_disable` fails while a table holds such a value; update or delete that row first.
 
 ## Attached and Temporary Databases
 
